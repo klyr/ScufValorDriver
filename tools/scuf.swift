@@ -145,6 +145,7 @@ func showDriver(_ driver: io_service_t) {
             "\($0) ms (\(1000 / max($0, 1)) Hz)"
         })
     }
+    row("Audio formats", (get("ControllerFormats") as? Data).map(audioFormats))
     print("Headset")
     row("Description size", (get("AccessoryDescription") as? Data).map { "\($0.count) bytes" })
     row("Formats", (get("HeadsetFormats") as? Data).map(audioFormats))

@@ -199,10 +199,10 @@ private:
     XboxReport lastSent;
     uint32_t readErrors;
     volatile SInt32 pendingReplies;
-    uint8_t identity[kIdentityMax];         // accessory description, received in chunks
+    uint8_t identity[kIdentityMax];         // description of a sender, received in chunks
     uint32_t identitySize;                  // 0 when no transfer is in progress
     uint8_t identitySender;
-    bool identified;
+    bool identified;                        // the accessory, not the controller
     bool closing;
     bool asleep;
     uint8_t outputSeq;
@@ -221,9 +221,9 @@ private:
     IOReturn queueRead();
     void handleReport(const uint8_t *data, uint32_t length);
     void publishIdentity(const uint8_t *payload);
-    void handleAccessory(const uint8_t *data, uint32_t length);
+    void handleGip(const uint8_t *data, uint32_t length);
     void requestIdentity(uint8_t sender);
-    void publishHeadset(const uint8_t *payload, uint32_t length);
+    void publishDescription(uint8_t sender, const uint8_t *payload, uint32_t length);
     void forgetHeadset();
     void sendAck(const GipHeader &header, uint32_t remaining);
     void reply(const uint8_t *data, uint32_t length);
@@ -539,14 +539,16 @@ void ScufValorDriver::publishIdentity(const uint8_t *payload)
 
 void ScufValorDriver::handleReport(const uint8_t *data, uint32_t length)
 {
-    if (length >= kHeaderSize && (data[1] & kGipSenderMask) != 0) {
-        handleAccessory(data, length);
+    if (length >= kHeaderSize &&
+        ((data[1] & kGipSenderMask) != 0 || data[0] == kGipIdentify)) {
+        handleGip(data, length);
         return;
     }
 
     if (length >= kHeaderSize + kAnnounceSize && data[0] == kGipAnnounce &&
         data[3] == kAnnounceSize) {
         publishIdentity(data + kHeaderSize);
+        requestIdentity(0);
         return;
     }
 
@@ -619,7 +621,7 @@ ScufValorGamepad *ScufValorDriver::createGamepad()
     return pad;
 }
 
-void ScufValorDriver::handleAccessory(const uint8_t *data, uint32_t length)
+void ScufValorDriver::handleGip(const uint8_t *data, uint32_t length)
 {
     GipHeader header;
     if (!gipReadHeader(data, length, header)) {
@@ -633,7 +635,7 @@ void ScufValorDriver::handleAccessory(const uint8_t *data, uint32_t length)
         identitySize = header.offset <= kIdentityMax ? header.offset : 0;
         identitySender = sender;
         if (identitySize == 0) {
-            LOG("unexpected accessory description size: %u", header.offset);
+            LOG("unexpected description size: %u", header.offset);
         }
     }
     if (header.options & kGipChunkStart) {
@@ -655,13 +657,13 @@ void ScufValorDriver::handleAccessory(const uint8_t *data, uint32_t length)
             return;
         }
         // An empty chunk ends the transfer
-        publishHeadset(identity, identitySize);
+        publishDescription(sender, identity, identitySize);
         identitySize = 0;
         return;
     }
 
     if (isIdentity) {
-        publishHeadset(payload, header.length);
+        publishDescription(sender, payload, header.length);
     } else if (header.command == kGipAnnounce) {
         forgetHeadset();
         requestIdentity(sender);
@@ -680,18 +682,22 @@ void ScufValorDriver::requestIdentity(uint8_t sender)
     reply(request, sizeof(request));
 }
 
-void ScufValorDriver::publishHeadset(const uint8_t *payload, uint32_t length)
+void ScufValorDriver::publishDescription(uint8_t sender, const uint8_t *payload, uint32_t length)
 {
-    identified = true;
-    setProperty("AccessoryDescription", const_cast<uint8_t *>(payload), length);
+    if (sender != 0) {
+        identified = true;
+    }
+    setProperty(sender == 0 ? "ControllerDescription" : "AccessoryDescription",
+                const_cast<uint8_t *>(payload), length);
 
     uint8_t count = 0;
     const uint8_t *formats = gipAudioFormats(payload, length, count);
     if (!formats) {
-        LOG("accessory without audio");
+        LOG("no audio formats from sender %u", sender);
         return;
     }
-    setProperty("HeadsetFormats", const_cast<uint8_t *>(formats), count * 2u);
+    setProperty(sender == 0 ? "ControllerFormats" : "HeadsetFormats",
+                const_cast<uint8_t *>(formats), count * 2u);
 }
 
 void ScufValorDriver::forgetHeadset()
