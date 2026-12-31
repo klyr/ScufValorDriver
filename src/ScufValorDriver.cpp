@@ -1,5 +1,25 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 // Presents a SCUF Valor wired controller (1b1c:3a35) to macOS as an
 // Xbox Wireless Controller (045e:02e0).
+//
+// Copyright (C) 2026 Julien Barbot <julien.barbot@gmail.com>
+//
+// Parts of the controller protocol are adapted from these Linux drivers:
+//
+// xpad (drivers/input/joystick/xpad.c)
+//   Copyright (c) 2002 Marko Friedemann <mfr@bmx-chemnitz.de>
+//                 2004 Oliver Schwartz <Oliver.Schwartz@gmx.de>,
+//                      Steven Toth <steve@toth.demon.co.uk>,
+//                      Franz Lehner <franz@caos.at>,
+//                      Ivan Hawkes <blackhawk@ivanhawkes.com>
+//                 2005 Dominic Cerquetti <binary1230@yahoo.com>
+//                 2006 Adam Buchbinder <adam.buchbinder@gmail.com>
+//                 2007 Jan Kratochvil <honza@jikos.cz>
+//                 2010 Christoph Fritz <chf.fritz@googlemail.com>
+//
+// xone (https://github.com/medusalix/xone)
+//   Copyright (C) 2021 Severin von Wnuck-Lipinski <severinvonw@outlook.de>
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>

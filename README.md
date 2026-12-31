@@ -52,6 +52,18 @@ all game controllers, then reconnect the controller:
 
 ## Credits
 
-The controller protocol follows the work of the Linux `xpad` and `xone` drivers.
+Parts of the controller protocol code are adapted from two Linux drivers. Thanks
+to their authors and contributors:
+
+- [xpad](https://github.com/torvalds/linux/blob/master/drivers/input/joystick/xpad.c),
+  by Marko Friedemann and others
+- [xone](https://github.com/medusalix/xone), by Severin von Wnuck-Lipinski and
+  others
+
+The full copyright notices are in `src/ScufValorDriver.cpp`.
+
+## License
+
+GPL-2.0-or-later, the same license as `xpad` and `xone`. See [LICENSE](LICENSE).
 
 Not affiliated with or endorsed by SCUF, Corsair or Microsoft.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Julien Barbot <julien.barbot@gmail.com>
+
 import Foundation
 import IOKit
 import IOKit.hid
