@@ -1,0 +1,580 @@
+// Presents a SCUF Valor wired controller (1b1c:3a35) to macOS as an
+// Xbox Wireless Controller (045e:02e0).
+
+#include <IOKit/IOLib.h>
+#include <IOKit/IOService.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/hid/IOHIDDevice.h>
+#include <IOKit/usb/IOUSBHostDevice.h>
+#include <IOKit/usb/IOUSBHostInterface.h>
+#include <IOKit/usb/IOUSBHostPipe.h>
+#include <IOKit/usb/StandardUSB.h>
+
+#define LOG(fmt, ...) IOLog("ScufValorDriver: " fmt "\n", ##__VA_ARGS__)
+
+static const uint32_t kInputSize = 64;
+static const uint32_t kAckSize = 13;
+static const uint32_t kMaxReadErrors = 5;
+static const uint32_t kGuideBit = 1u << 16;
+
+static const uint8_t kPowerOn[] = { 0x05, 0x20, 0x01, 0x01, 0x00 };
+static const uint8_t kLedOn[]   = { 0x0a, 0x20, 0x02, 0x03, 0x00, 0x01, 0x14 };
+
+static IOPMPowerState kPowerStates[] = {
+    { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
+};
+
+// State bits follow input bytes 4 and 5; bit 16 is the Xbox button
+struct Input {
+    uint32_t state;
+    int16_t lx, ly, rx, ry;     // up is positive
+    uint16_t lt, rt;            // 0-1023
+};
+
+// D-pad bits to hat: 0 = centred, 1-8 clockwise from up
+static const uint8_t kHats[16] = { 0,1,5,0, 7,8,6,0, 3,2,4,0, 0,0,0,0 };
+
+// Input and output reports of the Xbox One S over Bluetooth
+
+static const uint8_t kXboxDescriptor[] = {
+    0x05,0x01, 0x09,0x05, 0xA1,0x01, 0x85,0x01,
+    // Left stick: X, Y (unsigned 16-bit, 0x8000 centred)
+    0x09,0x01, 0xA1,0x00, 0x09,0x30, 0x09,0x31,
+    0x15,0x00, 0x27,0xFF,0xFF,0x00,0x00, 0x95,0x02, 0x75,0x10, 0x81,0x02, 0xC0,
+    // Right stick: Z, Rz
+    0x09,0x01, 0xA1,0x00, 0x09,0x32, 0x09,0x35,
+    0x15,0x00, 0x27,0xFF,0xFF,0x00,0x00, 0x95,0x02, 0x75,0x10, 0x81,0x02, 0xC0,
+    // Triggers: Brake (LT), Accelerator (RT), 10-bit in 16-bit fields
+    0x05,0x02, 0x09,0xC5, 0x15,0x00, 0x26,0xFF,0x03, 0x95,0x01, 0x75,0x0A, 0x81,0x02,
+    0x15,0x00, 0x25,0x00, 0x75,0x06, 0x95,0x01, 0x81,0x03,
+    0x05,0x02, 0x09,0xC4, 0x15,0x00, 0x26,0xFF,0x03, 0x95,0x01, 0x75,0x0A, 0x81,0x02,
+    0x15,0x00, 0x25,0x00, 0x75,0x06, 0x95,0x01, 0x81,0x03,
+    // Hat switch (1-8 clockwise from up, 0 = centred)
+    0x05,0x01, 0x09,0x39, 0x15,0x01, 0x25,0x08, 0x35,0x00, 0x46,0x3B,0x01,
+    0x66,0x14,0x00, 0x75,0x04, 0x95,0x01, 0x81,0x42,
+    0x75,0x04, 0x95,0x01, 0x15,0x00, 0x25,0x00, 0x35,0x00, 0x45,0x00,
+    0x65,0x00, 0x81,0x03,
+    // Buttons 1-15: A, B, -, X, Y, -, LB, RB, -, -, View, Menu, Guide, L3, R3
+    0x05,0x09, 0x19,0x01, 0x29,0x0F, 0x15,0x00, 0x25,0x01,
+    0x75,0x01, 0x95,0x0F, 0x81,0x02,
+    0x15,0x00, 0x25,0x00, 0x75,0x01, 0x95,0x01, 0x81,0x03,
+    // Consumer AC Back (View) + 7 bits padding
+    0x05,0x0C, 0x0A,0x24,0x02, 0x15,0x00, 0x25,0x01, 0x95,0x01, 0x75,0x01, 0x81,0x02,
+    0x15,0x00, 0x25,0x00, 0x75,0x07, 0x95,0x01, 0x81,0x03,
+    // Output report 3: PID Set Effect Report for rumble
+    0x05,0x0F, 0x09,0x21, 0x85,0x03, 0xA1,0x02,
+    0x09,0x97, 0x15,0x00, 0x25,0x01, 0x75,0x04, 0x95,0x01, 0x91,0x02,
+    0x15,0x00, 0x25,0x00, 0x75,0x04, 0x95,0x01, 0x91,0x03,
+    0x09,0x70, 0x15,0x00, 0x25,0x64, 0x75,0x08, 0x95,0x04, 0x91,0x02,
+    0x09,0x50, 0x66,0x01,0x10, 0x55,0x0E, 0x15,0x00, 0x26,0xFF,0x00,
+    0x75,0x08, 0x95,0x01, 0x91,0x02,
+    0x09,0xA7, 0x15,0x00, 0x26,0xFF,0x00, 0x75,0x08, 0x95,0x01, 0x91,0x02,
+    0x65,0x00, 0x55,0x00, 0x09,0x7C, 0x15,0x00, 0x26,0xFF,0x00,
+    0x75,0x08, 0x95,0x01, 0x91,0x02,
+    0xC0,
+    0xC0
+};
+
+struct __attribute__((packed)) XboxReport {
+    uint8_t id;
+    uint16_t lx, ly, rx, ry;    // unsigned 16-bit, 0x8000 centred
+    uint16_t lt, rt;            // 10-bit, 0..1023
+    uint8_t hat;                // 0 centred, 1-8 clockwise from up
+    uint16_t buttons;           // 15 button usages + padding bit
+    uint8_t consumer;           // AC Back (View)
+};
+static_assert(sizeof(XboxReport) == 17, "unexpected Xbox report layout");
+
+static XboxReport buildReport(const Input &in)
+{
+    // State bit for each HID button 1-15, -1 = unused
+    static const int8_t source[15] = { 4, 5, -1, 6, 7, -1, 12, 13, -1, -1, 3, 2, 16, 14, 15 };
+    XboxReport r = {};
+    r.id = 0x01;
+    for (int i = 0; i < 15; i++) {
+        if (source[i] >= 0 && (in.state & (1u << source[i]))) {
+            r.buttons = static_cast<uint16_t>(r.buttons | (1u << i));
+        }
+    }
+    r.hat = kHats[(in.state >> 8) & 0x0f];
+    r.lx = static_cast<uint16_t>(0x8000 + in.lx);
+    r.ly = static_cast<uint16_t>(0x7fff - in.ly);       // up is low
+    r.rx = static_cast<uint16_t>(0x8000 + in.rx);
+    r.ry = static_cast<uint16_t>(0x7fff - in.ry);
+    r.lt = in.lt > 1023 ? 1023 : in.lt;                // 10-bit fields
+    r.rt = in.rt > 1023 ? 1023 : in.rt;
+    r.consumer = (in.state >> 3) & 1;                   // View, sent twice
+    return r;
+}
+
+// ---- HID device -------------------------------------------------------------
+
+class ScufValorDriver;
+
+class ScufValorGamepad : public IOHIDDevice {
+    OSDeclareDefaultStructors(ScufValorGamepad)
+
+public:
+    ScufValorDriver *owner = nullptr;
+
+    IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType reportType,
+                       IOOptionBits options) override;
+    IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType reportType,
+                       IOOptionBits options, UInt32 completionTimeout,
+                       IOHIDCompletion *completion) override;
+
+    IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
+        *out = IOBufferMemoryDescriptor::withBytes(kXboxDescriptor, sizeof(kXboxDescriptor), kIODirectionOut);
+        return *out ? kIOReturnSuccess : kIOReturnNoMemory;
+    }
+    // "USB" would make SDL expect the wired protocol instead of HID
+    OSString *newTransportString() const override { return OSString::withCString("Bluetooth"); }
+    OSString *newManufacturerString() const override { return OSString::withCString("Microsoft"); }
+    OSString *newProductString() const override { return OSString::withCString("Xbox Wireless Controller"); }
+    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(0x045E, 32); }
+    OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(0x02E0, 32); }
+    OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(0x01, 32); }
+    OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(0x05, 32); }
+};
+
+OSDefineMetaClassAndStructors(ScufValorGamepad, IOHIDDevice)
+
+// ---- USB driver -------------------------------------------------------------
+
+class ScufValorDriver : public IOService {
+    OSDeclareDefaultStructors(ScufValorDriver)
+
+public:
+    bool start(IOService *provider) override;
+    bool willTerminate(IOService *provider, IOOptionBits options) override;
+    void stop(IOService *provider) override;
+    void free() override;
+    IOReturn setPowerState(unsigned long ordinal, IOService *whatDevice) override;
+    void setRumble(uint8_t strong, uint8_t weak);
+
+private:
+    IOUSBHostDevice *device;
+    IOUSBHostInterface *interface;
+    IOUSBHostPipe *inPipe;
+    IOUSBHostPipe *outPipe;
+    IOBufferMemoryDescriptor *inBuffer;
+    IOBufferMemoryDescriptor *ackBuffer;
+    IOBufferMemoryDescriptor *reportBuffer;
+    IOUSBHostCompletion inCompletion;
+    IOUSBHostCompletion ackCompletion;
+    ScufValorGamepad *gamepad;
+    Input input;
+    XboxReport lastSent;
+    uint32_t readErrors;
+    bool ackBusy;
+    bool closing;
+    bool asleep;
+    uint8_t outputSeq;
+    IOLock *lock;               // sleep/wake and teardown
+    IOLock *outLock;            // rumble against sleep and teardown
+
+    bool setUp();
+    void shutDown();
+    bool findPipes();
+    bool wakeController();
+    IOReturn send(const uint8_t *data, uint32_t length);
+    IOReturn writeRumbleLocked(uint8_t strong, uint8_t weak);
+    IOReturn queueRead();
+    void handleReport(const uint8_t *data, uint32_t length);
+    void sendAck(uint8_t sequence);
+    ScufValorGamepad *createGamepad();
+    void postReport();
+    static void readDone(void *owner, void *parameter, IOReturn status, uint32_t bytes);
+    static void ackDone(void *owner, void *parameter, IOReturn status, uint32_t bytes);
+};
+
+OSDefineMetaClassAndStructors(ScufValorDriver, IOService)
+
+// Chrome's Xbox haptic path sends report 0x03 with 8-bit motor magnitudes:
+// { 03, 0f, left-trigger, right-trigger, strong, weak, ff, 00, 01 }.
+IOReturn ScufValorGamepad::setReport(IOMemoryDescriptor *report,
+                                     IOHIDReportType reportType,
+                                     IOOptionBits options)
+{
+    if (reportType != kIOHIDReportTypeOutput) {
+        return kIOReturnUnsupported;
+    }
+    if (!owner) {
+        return kIOReturnNotAttached;
+    }
+    const uint8_t reportID = static_cast<uint8_t>(options & 0xff);
+    if (reportID != 0x03 || !report) {
+        return kIOReturnUnsupported;
+    }
+
+    uint8_t bytes[9] = {};
+    const IOByteCount length = report->getLength();
+    const IOByteCount wanted = length < sizeof(bytes) ? length : sizeof(bytes);
+    if (wanted < 6) {
+        return kIOReturnBadArgument;
+    }
+    if (report->readBytes(0, bytes, wanted) != wanted) {
+        return kIOReturnError;
+    }
+
+    if (bytes[0] != 0x03) {
+        return kIOReturnBadArgument;
+    }
+    // Chrome ends the report with 0x01 and uses 0-255; SDL (Steam) uses 0-100
+    if (bytes[8] != 0x01) {
+        for (int i = 4; i <= 5; i++) {
+            bytes[i] = static_cast<uint8_t>((bytes[i] > 100 ? 100 : bytes[i]) * 255 / 100);
+        }
+    }
+    owner->setRumble(bytes[4], bytes[5]);
+    return kIOReturnSuccess;
+}
+
+// Asynchronous path: same work, then tell the caller it finished
+IOReturn ScufValorGamepad::setReport(IOMemoryDescriptor *report,
+                                     IOHIDReportType reportType,
+                                     IOOptionBits options,
+                                     UInt32,
+                                     IOHIDCompletion *completion)
+{
+    const IOReturn result = setReport(report, reportType, options);
+    if (result == kIOReturnSuccess && completion && completion->action) {
+        completion->action(completion->target, completion->parameter, result, 0);
+    }
+    return result;
+}
+
+bool ScufValorDriver::start(IOService *provider)
+{
+    if (!IOService::start(provider)) {
+        return false;
+    }
+    lock = IOLockAlloc();
+    outLock = IOLockAlloc();
+    device = OSDynamicCast(IOUSBHostDevice, provider);
+    if (!lock || !outLock || !device || !setUp()) {
+        shutDown();
+        IOService::stop(provider);
+        return false;
+    }
+    PMinit();
+    provider->joinPMtree(this);
+    registerPowerDriver(this, kPowerStates, 2);
+    LOG("ready as Xbox Wireless Controller (045e:02e0)");
+    registerService();
+    return true;
+}
+
+bool ScufValorDriver::setUp()
+{
+    if (!device->open(this) || device->setConfiguration(1) != kIOReturnSuccess) {
+        LOG("could not open the device");
+        return false;
+    }
+
+    OSIterator *iterator = device->getChildIterator(gIOServicePlane);
+    if (!iterator) {
+        return false;
+    }
+    while (OSObject *child = iterator->getNextObject()) {
+        IOUSBHostInterface *found = OSDynamicCast(IOUSBHostInterface, child);
+        if (found && found->getInterfaceDescriptor()->bInterfaceNumber == 0) {
+            found->retain();
+            interface = found;
+            break;
+        }
+    }
+    iterator->release();
+
+    if (!interface || !interface->open(this) || !findPipes()) {
+        LOG("could not set up interface 0");
+        return false;
+    }
+
+    inBuffer = IOBufferMemoryDescriptor::withCapacity(kInputSize, kIODirectionIn);
+    ackBuffer = IOBufferMemoryDescriptor::withCapacity(kAckSize, kIODirectionInOut);
+    reportBuffer = IOBufferMemoryDescriptor::withCapacity(sizeof(XboxReport), kIODirectionInOut);
+    gamepad = createGamepad();
+    if (!inBuffer || !ackBuffer || !reportBuffer || !gamepad) {
+        return false;
+    }
+    inCompletion.owner = this;
+    inCompletion.action = &ScufValorDriver::readDone;
+    inCompletion.parameter = nullptr;
+    ackCompletion.owner = this;
+    ackCompletion.action = &ScufValorDriver::ackDone;
+    ackCompletion.parameter = nullptr;
+
+    return wakeController();
+}
+
+bool ScufValorDriver::findPipes()
+{
+    const StandardUSB::ConfigurationDescriptor *config = interface->getConfigurationDescriptor();
+    const StandardUSB::InterfaceDescriptor *iface = interface->getInterfaceDescriptor();
+    const StandardUSB::EndpointDescriptor *ep = nullptr;
+
+    while ((ep = StandardUSB::getNextEndpointDescriptor(
+                config, iface,
+                reinterpret_cast<const StandardUSB::Descriptor *>(ep)))) {
+        if ((ep->bmAttributes & 0x03) != 0x03) {
+            continue;   // not an interrupt endpoint
+        }
+        IOUSBHostPipe **slot = (ep->bEndpointAddress & 0x80) ? &inPipe : &outPipe;
+        if (!*slot) {
+            *slot = interface->copyPipe(ep->bEndpointAddress);
+        }
+    }
+    return inPipe && outPipe;
+}
+
+bool ScufValorDriver::wakeController()
+{
+    IOLockLock(outLock);
+    readErrors = 0;
+    outputSeq = 0;
+    const bool ok = queueRead() == kIOReturnSuccess &&
+                    send(kPowerOn, sizeof(kPowerOn)) == kIOReturnSuccess &&
+                    send(kLedOn, sizeof(kLedOn)) == kIOReturnSuccess;
+    IOLockUnlock(outLock);
+    return ok;
+}
+
+// Synchronous: never call from a completion
+IOReturn ScufValorDriver::send(const uint8_t *data, uint32_t length)
+{
+    IOBufferMemoryDescriptor *buffer =
+        IOBufferMemoryDescriptor::withBytes(data, length, kIODirectionOut);
+    if (!buffer) {
+        return kIOReturnNoMemory;
+    }
+    uint32_t sent = 0;
+    IOReturn result = outPipe->io(buffer, length, sent, 0);
+    buffer->release();
+    return result;
+}
+
+// Caller holds outLock. GIP rumble packet: 0-100 magnitudes for the left
+// (strong) and right (weak) motors.
+IOReturn ScufValorDriver::writeRumbleLocked(uint8_t strong, uint8_t weak)
+{
+    if (!outPipe) {
+        return kIOReturnNotAttached;
+    }
+    if (++outputSeq == 0) {
+        outputSeq = 1;
+    }
+    const uint8_t packet[] = {
+        0x09, 0x00, outputSeq, 0x09, 0x00, 0x0F, 0x00, 0x00,
+        strong, weak, 0xFF, 0x00, 0xEB
+    };
+    return send(packet, sizeof(packet));
+}
+
+void ScufValorDriver::setRumble(uint8_t strong, uint8_t weak)
+{
+    const uint8_t s = static_cast<uint8_t>((static_cast<uint32_t>(strong) * 100u + 127u) / 255u);
+    const uint8_t w = static_cast<uint8_t>((static_cast<uint32_t>(weak) * 100u + 127u) / 255u);
+    IOLockLock(outLock);
+    if (!closing && !asleep) {
+        writeRumbleLocked(s, w);
+    }
+    IOLockUnlock(outLock);
+}
+
+IOReturn ScufValorDriver::queueRead()
+{
+    return inPipe->io(inBuffer, kInputSize, &inCompletion, 0);
+}
+
+void ScufValorDriver::readDone(void *owner, void *, IOReturn status, uint32_t bytes)
+{
+    ScufValorDriver *self = static_cast<ScufValorDriver *>(owner);
+    if (self->closing || self->asleep || status == kIOReturnAborted) {
+        return;
+    }
+    if (status == kIOReturnSuccess) {
+        self->readErrors = 0;
+        self->handleReport(static_cast<const uint8_t *>(self->inBuffer->getBytesNoCopy()), bytes);
+    } else {
+        LOG("read error 0x%08x", status);
+        if (++self->readErrors > kMaxReadErrors) {
+            LOG("giving up, replug the controller");
+            return;
+        }
+    }
+    if (self->queueRead() != kIOReturnSuccess) {
+        LOG("could not queue read, replug the controller");
+    }
+}
+
+void ScufValorDriver::handleReport(const uint8_t *data, uint32_t length)
+{
+    if (length >= 5 && data[0] == 0x07) {           // Xbox button
+        if (data[1] == 0x30) {
+            sendAck(data[2]);
+        }
+        input.state = (input.state & ~kGuideBit) | ((data[4] & 0x01) ? kGuideBit : 0);
+    } else if (length >= 18 && data[0] == 0x20) {   // everything else
+        auto read = [data](int offset) {
+            return static_cast<int16_t>(data[offset] | (data[offset + 1] << 8));
+        };
+        input.state = (input.state & kGuideBit) | ((data[4] | (data[5] << 8)) & 0xfffc);
+        input.lt = static_cast<uint16_t>(read(6));
+        input.rt = static_cast<uint16_t>(read(8));
+        input.lx = read(10);
+        input.ly = read(12);
+        input.rx = read(14);
+        input.ry = read(16);
+    } else {
+        return;
+    }
+
+    postReport();
+}
+
+// Only called while reads are running or, for sleep, after they are aborted
+void ScufValorDriver::postReport()
+{
+    const XboxReport report = buildReport(input);
+    if (!gamepad || memcmp(&report, &lastSent, sizeof(report)) == 0) {
+        return;
+    }
+    if (reportBuffer->writeBytes(0, &report, sizeof(report)) != sizeof(report)) {
+        return;
+    }
+    const IOReturn result = gamepad->handleReport(reportBuffer, kIOHIDReportTypeInput);
+    if (result != kIOReturnSuccess) {
+        LOG("handleReport: 0x%08x", result);
+        return;
+    }
+    lastSent = report;
+}
+
+ScufValorGamepad *ScufValorDriver::createGamepad()
+{
+    ScufValorGamepad *pad = OSTypeAlloc(ScufValorGamepad);
+    if (!pad) {
+        return nullptr;
+    }
+    if (!pad->init()) {
+        pad->release();
+        return nullptr;
+    }
+    pad->owner = this;
+    if (!pad->attach(this)) {
+        pad->release();
+        return nullptr;
+    }
+    if (!pad->start(this)) {
+        pad->detach(this);
+        pad->release();
+        return nullptr;
+    }
+    return pad;
+}
+
+void ScufValorDriver::sendAck(uint8_t sequence)
+{
+    if (ackBusy) {
+        return;
+    }
+    const uint8_t ack[kAckSize] = { 0x01, 0x20, sequence, 0x09, 0x00, 0x07, 0x20,
+                                    0x02, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    ackBuffer->writeBytes(0, ack, kAckSize);
+    ackBusy = outPipe->io(ackBuffer, kAckSize, &ackCompletion, 0) == kIOReturnSuccess;
+}
+
+void ScufValorDriver::ackDone(void *owner, void *, IOReturn, uint32_t)
+{
+    static_cast<ScufValorDriver *>(owner)->ackBusy = false;
+}
+
+IOReturn ScufValorDriver::setPowerState(unsigned long ordinal, IOService *)
+{
+    IOLockLock(lock);
+    if (!closing && ordinal == 0 && !asleep) {
+        IOLockLock(outLock);
+        if (outPipe) {
+            writeRumbleLocked(0, 0);
+        }
+        asleep = true;
+        if (outPipe) {
+            outPipe->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted, this);
+        }
+        IOLockUnlock(outLock);
+        inPipe->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted, this);
+        input = Input{};            // nothing stays held across sleep
+        postReport();
+    } else if (!closing && ordinal != 0 && asleep) {
+        asleep = false;
+        if (!wakeController()) {
+            LOG("could not restart after sleep, replug the controller");
+        }
+    }
+    IOLockUnlock(lock);
+    return kIOPMAckImplied;
+}
+
+// Safe to call more than once
+void ScufValorDriver::shutDown()
+{
+    if (lock) IOLockLock(lock);
+    closing = true;
+    if (outLock) IOLockLock(outLock);
+    if (outPipe && !asleep) {
+        writeRumbleLocked(0, 0);
+    }
+    if (inPipe) {
+        inPipe->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted, this);
+    }
+    if (outPipe) {
+        outPipe->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted, this);
+    }
+    OSSafeReleaseNULL(inPipe);
+    OSSafeReleaseNULL(outPipe);
+    if (outLock) IOLockUnlock(outLock);
+    if (gamepad) {
+        gamepad->terminate();
+        OSSafeReleaseNULL(gamepad);
+    }
+    OSSafeReleaseNULL(inBuffer);
+    OSSafeReleaseNULL(ackBuffer);
+    OSSafeReleaseNULL(reportBuffer);
+    if (interface) {
+        interface->close(this);
+        OSSafeReleaseNULL(interface);
+    }
+    if (device) {
+        device->close(this);
+        device = nullptr;
+    }
+    if (lock) IOLockUnlock(lock);
+}
+
+bool ScufValorDriver::willTerminate(IOService *provider, IOOptionBits options)
+{
+    shutDown();
+    return IOService::willTerminate(provider, options);
+}
+
+void ScufValorDriver::stop(IOService *provider)
+{
+    PMstop();
+    shutDown();
+    IOService::stop(provider);
+}
+
+void ScufValorDriver::free()
+{
+    if (lock) {
+        IOLockFree(lock);
+        lock = nullptr;
+    }
+    if (outLock) {
+        IOLockFree(outLock);
+        outLock = nullptr;
+    }
+    IOService::free();
+}

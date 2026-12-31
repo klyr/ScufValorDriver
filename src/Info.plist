@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>ScufValorDriver</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.julien.ScufValorDriver</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>ScufValorDriver</string>
+	<key>CFBundlePackageType</key>
+	<string>KEXT</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>5</string>
+	<key>IOKitPersonalities</key>
+	<dict>
+		<key>ScufValorProWired</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>com.julien.ScufValorDriver</string>
+			<key>CFBundleIdentifierKernel</key>
+			<string>com.julien.ScufValorDriver</string>
+			<key>IOClass</key>
+			<string>ScufValorDriver</string>
+			<key>IOProbeScore</key>
+			<integer>1000</integer>
+			<key>IOProviderClass</key>
+			<string>IOUSBHostDevice</string>
+			<key>idProduct</key>
+			<integer>14901</integer>
+			<key>idVendor</key>
+			<integer>6940</integer>
+		</dict>
+	</dict>
+	<key>OSBundleLibraries</key>
+	<dict>
+		<key>com.apple.iokit.IOHIDFamily</key>
+		<string>2.0.0</string>
+		<key>com.apple.iokit.IOUSBHostFamily</key>
+		<string>1.2</string>
+		<key>com.apple.kpi.iokit</key>
+		<string>23.0.0</string>
+		<key>com.apple.kpi.libkern</key>
+		<string>23.0.0</string>
+	</dict>
+</dict>
+</plist>
