@@ -450,11 +450,14 @@ bool ScufValorDriver::wakeController()
     IOLockLock(outLock);
     readErrors = 0;
     outputSeq = 0;
-    // Its announce can be missed, so do not wait for it to ask for the description
-    const bool ok = queueRead() == kIOReturnSuccess &&
-                    send(kDescribe, sizeof(kDescribe)) == kIOReturnSuccess &&
-                    send(kPowerOn, sizeof(kPowerOn)) == kIOReturnSuccess &&
-                    send(kLedOn, sizeof(kLedOn)) == kIOReturnSuccess;
+    const bool ok = queueRead() == kIOReturnSuccess;
+    if (ok) {
+        // Not send(): start() would hang, and the boot with it, if the
+        // controller did not accept a packet
+        reply(kDescribe, sizeof(kDescribe));    // its announce can be missed
+        reply(kPowerOn, sizeof(kPowerOn));
+        reply(kLedOn, sizeof(kLedOn));
+    }
     IOLockUnlock(outLock);
     return ok;
 }
@@ -743,7 +746,7 @@ void ScufValorDriver::sendAck(const GipHeader &header, uint32_t remaining)
     reply(ack, sizeof(ack));
 }
 
-// Asynchronous, for use in read completions. The limit bounds memory use if the
+// Asynchronous, for use where blocking is not allowed. The limit bounds memory use if the
 // controller stops accepting data.
 void ScufValorDriver::reply(const uint8_t *data, uint32_t length)
 {
@@ -764,6 +767,7 @@ void ScufValorDriver::reply(const uint8_t *data, uint32_t length)
 
     OSIncrementAtomic(&pendingReplies);
     if (outPipe->io(buffer, length, &completion, 0) != kIOReturnSuccess) {
+        LOG("could not queue a packet");
         OSDecrementAtomic(&pendingReplies);
         buffer->release();
     }
