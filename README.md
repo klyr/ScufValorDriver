@@ -1,8 +1,9 @@
 # SCUF Valor driver for macOS
 
 A kernel extension that makes the SCUF Valor wired controller (`1b1c:3a35`)
-appear as an Xbox Wireless Controller (`045e:02e0`), with sticks, triggers and
-rumble. Includes `scuf`, a command-line tool to inspect and test it.
+appear as an Xbox Wireless Controller (`045e:0b13`), with sticks, triggers,
+rumble and the Share button. Includes `scuf`, a command-line tool to inspect and
+test it.
 
 ## Warning
 

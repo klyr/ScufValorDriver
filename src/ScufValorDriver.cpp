@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // Presents a SCUF Valor wired controller (1b1c:3a35) to macOS as an
-// Xbox Wireless Controller (045e:02e0).
+// Xbox Wireless Controller (045e:0b13).
 //
 // Copyright (C) 2026 Julien Barbot <julien.barbot@gmail.com>
 //
@@ -36,6 +36,9 @@ static const uint32_t kInputSize = 64;
 static const uint32_t kAckSize = 13;
 static const uint32_t kMaxReadErrors = 5;
 static const uint32_t kGuideBit = 1u << 16;
+static const uint32_t kShareBit = 1u << 17;
+static const uint32_t kShareFromEnd = 18;
+static const uint32_t kShareMinSize = 36;    // below this, Share would overlap the sticks
 static const uint32_t kHeaderSize = 4;
 static const uint32_t kAnnounceSize = 28;
 
@@ -47,7 +50,7 @@ static IOPMPowerState kPowerStates[] = {
     { kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
 };
 
-// State bits follow input bytes 4 and 5; bit 16 is the Xbox button
+// State bits follow input bytes 4 and 5; bit 16 is the Xbox button, bit 17 Share
 struct Input {
     uint32_t state;
     int16_t lx, ly, rx, ry;     // up is positive
@@ -57,7 +60,7 @@ struct Input {
 // D-pad bits to hat: 0 = centred, 1-8 clockwise from up
 static const uint8_t kHats[16] = { 0,1,5,0, 7,8,6,0, 3,2,4,0, 0,0,0,0 };
 
-// Input and output reports of the Xbox One S over Bluetooth
+// Input and output reports of the Xbox Series X controller over Bluetooth
 
 static const uint8_t kXboxDescriptor[] = {
     0x05,0x01, 0x09,0x05, 0xA1,0x01, 0x85,0x01,
@@ -81,8 +84,8 @@ static const uint8_t kXboxDescriptor[] = {
     0x05,0x09, 0x19,0x01, 0x29,0x0F, 0x15,0x00, 0x25,0x01,
     0x75,0x01, 0x95,0x0F, 0x81,0x02,
     0x15,0x00, 0x25,0x00, 0x75,0x01, 0x95,0x01, 0x81,0x03,
-    // Consumer AC Back (View) + 7 bits padding
-    0x05,0x0C, 0x0A,0x24,0x02, 0x15,0x00, 0x25,0x01, 0x95,0x01, 0x75,0x01, 0x81,0x02,
+    // Consumer Record (Share) + 7 bits padding
+    0x05,0x0C, 0x09,0xB2, 0x15,0x00, 0x25,0x01, 0x95,0x01, 0x75,0x01, 0x81,0x02,
     0x15,0x00, 0x25,0x00, 0x75,0x07, 0x95,0x01, 0x81,0x03,
     // Output report 3: PID Set Effect Report for rumble
     0x05,0x0F, 0x09,0x21, 0x85,0x03, 0xA1,0x02,
@@ -104,7 +107,7 @@ struct __attribute__((packed)) XboxReport {
     uint16_t lt, rt;            // 10-bit, 0..1023
     uint8_t hat;                // 0 centred, 1-8 clockwise from up
     uint16_t buttons;           // 15 button usages + padding bit
-    uint8_t consumer;           // AC Back (View)
+    uint8_t share;
 };
 static_assert(sizeof(XboxReport) == 17, "unexpected Xbox report layout");
 
@@ -126,7 +129,7 @@ static XboxReport buildReport(const Input &in)
     r.ry = static_cast<uint16_t>(0x7fff - in.ry);
     r.lt = in.lt > 1023 ? 1023 : in.lt;                // 10-bit fields
     r.rt = in.rt > 1023 ? 1023 : in.rt;
-    r.consumer = (in.state >> 3) & 1;                   // View, sent twice
+    r.share = (in.state & kShareBit) ? 1 : 0;
     return r;
 }
 
@@ -155,7 +158,7 @@ public:
     OSString *newManufacturerString() const override { return OSString::withCString("Microsoft"); }
     OSString *newProductString() const override { return OSString::withCString("Xbox Wireless Controller"); }
     OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(0x045E, 32); }
-    OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(0x02E0, 32); }
+    OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(0x0B13, 32); }
     OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(0x01, 32); }
     OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(0x05, 32); }
 };
@@ -284,7 +287,7 @@ bool ScufValorDriver::start(IOService *provider)
     PMinit();
     provider->joinPMtree(this);
     registerPowerDriver(this, kPowerStates, 2);
-    LOG("ready as Xbox Wireless Controller (045e:02e0)");
+    LOG("ready as Xbox Wireless Controller (045e:0b13)");
     registerService();
     return true;
 }
@@ -478,7 +481,9 @@ void ScufValorDriver::handleReport(const uint8_t *data, uint32_t length)
         auto read = [data](int offset) {
             return static_cast<int16_t>(data[offset] | (data[offset + 1] << 8));
         };
-        input.state = (input.state & kGuideBit) | ((data[4] | (data[5] << 8)) & 0xfffc);
+        const bool share = length >= kShareMinSize && (data[length - kShareFromEnd] & 0x01);
+        input.state = (input.state & kGuideBit) | ((data[4] | (data[5] << 8)) & 0xfffc) |
+                      (share ? kShareBit : 0);
         input.lt = static_cast<uint16_t>(read(6));
         input.rt = static_cast<uint16_t>(read(8));
         input.lx = read(10);

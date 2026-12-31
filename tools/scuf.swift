@@ -12,9 +12,9 @@ usage: scuf <command>
   rumble [strong] [weak]   run the motors for 1 second (0-100, default 50)
 """
 
-// Order matches the bits of the report's button field
+// Order matches the bits of the report's button field, then the Share byte
 let buttonNames = ["A", "B", "", "X", "Y", "", "LB", "RB", "", "",
-                   "View", "Menu", "Xbox", "L3", "R3"]
+                   "View", "Menu", "Xbox", "L3", "R3", "", "Share"]
 let hatNames = ["-", "Up", "Up-Right", "Right", "Down-Right",
                 "Down", "Down-Left", "Left", "Up-Left"]
 let axisNames = ["LX", "LY", "RX", "RY", "LT", "RT"]
@@ -34,13 +34,13 @@ struct State {
         guard length >= 17, r[0] == 1 else { return nil }
         for i in 0..<6 { axes[i] = Int(r[1 + 2 * i]) | Int(r[2 + 2 * i]) << 8 }
         hat = Int(r[13])
-        buttons = Int(r[14]) | Int(r[15]) << 8
+        buttons = Int(r[14]) | Int(r[15]) << 8 | Int(r[16]) << 16
     }
 }
 
 let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
 IOHIDManagerSetDeviceMatching(manager,
-    [kIOHIDVendorIDKey: 0x045E, kIOHIDProductIDKey: 0x02E0] as CFDictionary)
+    [kIOHIDVendorIDKey: 0x045E, kIOHIDProductIDKey: 0x0B13] as CFDictionary)
 
 func openManager() {
     let result = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
