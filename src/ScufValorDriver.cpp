@@ -549,6 +549,14 @@ void ScufValorDriver::ackDone(void *owner, void *, IOReturn, uint32_t)
     static_cast<ScufValorDriver *>(owner)->ackBusy = false;
 }
 
+static void abortPipe(IOUSBHostPipe *pipe)
+{
+    const IOReturn result = pipe->abort(IOUSBHostIOSource::kAbortSynchronous);
+    if (result != kIOReturnSuccess) {
+        LOG("abort: 0x%08x", result);
+    }
+}
+
 IOReturn ScufValorDriver::setPowerState(unsigned long ordinal, IOService *)
 {
     IOLockLock(lock);
@@ -559,10 +567,10 @@ IOReturn ScufValorDriver::setPowerState(unsigned long ordinal, IOService *)
         }
         asleep = true;
         if (outPipe) {
-            outPipe->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted, this);
+            abortPipe(outPipe);
         }
         IOLockUnlock(outLock);
-        inPipe->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted, this);
+        abortPipe(inPipe);
         input = Input{};            // nothing stays held across sleep
         postReport();
     } else if (!closing && ordinal != 0 && asleep) {
@@ -585,10 +593,10 @@ void ScufValorDriver::shutDown()
         writeRumbleLocked(0, 0);
     }
     if (inPipe) {
-        inPipe->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted, this);
+        abortPipe(inPipe);
     }
     if (outPipe) {
-        outPipe->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted, this);
+        abortPipe(outPipe);
     }
     OSSafeReleaseNULL(inPipe);
     OSSafeReleaseNULL(outPipe);
