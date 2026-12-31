@@ -36,6 +36,8 @@ static const uint32_t kInputSize = 64;
 static const uint32_t kAckSize = 13;
 static const uint32_t kMaxReadErrors = 5;
 static const uint32_t kGuideBit = 1u << 16;
+static const uint32_t kHeaderSize = 4;
+static const uint32_t kAnnounceSize = 28;
 
 static const uint8_t kPowerOn[] = { 0x05, 0x20, 0x01, 0x01, 0x00 };
 static const uint8_t kLedOn[]   = { 0x0a, 0x20, 0x02, 0x03, 0x00, 0x01, 0x14 };
@@ -202,6 +204,7 @@ private:
     IOReturn writeRumbleLocked(uint8_t strong, uint8_t weak);
     IOReturn queueRead();
     void handleReport(const uint8_t *data, uint32_t length);
+    void publishIdentity(const uint8_t *payload);
     void sendAck(uint8_t sequence);
     ScufValorGamepad *createGamepad();
     void postReport();
@@ -334,6 +337,9 @@ bool ScufValorDriver::findPipes()
     const StandardUSB::ConfigurationDescriptor *config = interface->getConfigurationDescriptor();
     const StandardUSB::InterfaceDescriptor *iface = interface->getInterfaceDescriptor();
     const StandardUSB::EndpointDescriptor *ep = nullptr;
+    const uint8_t speed = device->getSpeed();
+
+    setProperty("MaxPowerMa", StandardUSB::getConfigurationMaxPowerMilliAmps(speed, config), 32);
 
     while ((ep = StandardUSB::getNextEndpointDescriptor(
                 config, iface,
@@ -341,10 +347,18 @@ bool ScufValorDriver::findPipes()
         if ((ep->bmAttributes & 0x03) != 0x03) {
             continue;   // not an interrupt endpoint
         }
-        IOUSBHostPipe **slot = (ep->bEndpointAddress & 0x80) ? &inPipe : &outPipe;
-        if (!*slot) {
-            *slot = interface->copyPipe(ep->bEndpointAddress);
+        const bool isInput = ep->bEndpointAddress & 0x80;
+        IOUSBHostPipe **slot = isInput ? &inPipe : &outPipe;
+        if (*slot) {
+            continue;
         }
+        *slot = interface->copyPipe(ep->bEndpointAddress);
+
+        setProperty(isInput ? "InputEndpoint" : "OutputEndpoint", ep->bEndpointAddress, 8);
+        setProperty(isInput ? "InputPacketSize" : "OutputPacketSize",
+                    StandardUSB::getEndpointMaxPacketSize(speed, ep), 16);
+        setProperty(isInput ? "InputIntervalMs" : "OutputIntervalMs",
+                    StandardUSB::getEndpointIntervalFrames(speed, ep), 32);
     }
     return inPipe && outPipe;
 }
@@ -429,8 +443,30 @@ void ScufValorDriver::readDone(void *owner, void *, IOReturn status, uint32_t by
     }
 }
 
+// GIP announce payload: address at 0, firmware version at 12, hardware at 20
+void ScufValorDriver::publishIdentity(const uint8_t *payload)
+{
+    char text[24];      // "65535.65535.65535.65535"
+    auto setVersion = [&](const char *key, const uint8_t *v) {
+        snprintf(text, sizeof(text), "%u.%u.%u.%u", v[0] | (v[1] << 8), v[2] | (v[3] << 8),
+                 v[4] | (v[5] << 8), v[6] | (v[7] << 8));
+        setProperty(key, text);
+    };
+    setVersion("FirmwareVersion", payload + 12);
+    setVersion("HardwareVersion", payload + 20);
+
+    snprintf(text, sizeof(text), "%02x:%02x:%02x:%02x:%02x:%02x", payload[0], payload[1],
+             payload[2], payload[3], payload[4], payload[5]);
+    setProperty("ControllerAddress", text);
+}
+
 void ScufValorDriver::handleReport(const uint8_t *data, uint32_t length)
 {
+    if (length >= kHeaderSize + kAnnounceSize && data[0] == 0x02 && data[3] == kAnnounceSize) {
+        publishIdentity(data + kHeaderSize);
+        return;
+    }
+
     if (length >= 5 && data[0] == 0x07) {           // Xbox button
         if (data[1] == 0x30) {
             sendAck(data[2]);
