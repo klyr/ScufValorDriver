@@ -47,12 +47,11 @@ static const uint32_t kHeaderSize = 4;
 static const uint32_t kAnnounceSize = 28;
 static const uint8_t kDataInterface = 0;
 static const uint8_t kAudioInterface = 1;
-static const uint8_t kAudioOff = 0;         // alternate settings of the audio interface
-static const uint8_t kAudioOn = 1;
+static const uint8_t kAudioOn = 1;          // alternate setting of the audio interface
 
-static const uint8_t kDescribe[] = { kGipIdentify, kGipInternal, 0x01, 0x00 };
 static const uint8_t kPowerOn[] = { 0x05, 0x20, 0x01, 0x01, 0x00 };
 static const uint8_t kLedOn[]   = { 0x0a, 0x20, 0x02, 0x03, 0x00, 0x01, 0x14 };
+static const uint8_t kAuthDone[] = { 0x06, 0x20, 0x03, 0x02, 0x01, 0x00 };  // from xpad
 
 static IOPMPowerState kPowerStates[] = {
     { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
@@ -204,7 +203,8 @@ private:
     uint8_t identity[kIdentityMax];         // description of a sender, received in chunks
     uint32_t identitySize;                  // 0 when no transfer is in progress
     uint8_t identitySender;
-    bool identified;                        // the accessory, not the controller
+    bool controllerDescribed;
+    bool accessoryDescribed;
     uint8_t trace[kTraceMax];               // temporary: packets other than input
     uint32_t traceSize;
     bool closing;
@@ -389,12 +389,6 @@ void ScufValorDriver::findAudio()
         return;
     }
 
-    // Some third-party controllers need this even though it is the default (xone)
-    const IOReturn result = audioInterface->selectAlternateSetting(kAudioOff);
-    if (result != kIOReturnSuccess) {
-        LOG("could not turn audio off: 0x%08x", result);
-    }
-
     const StandardUSB::ConfigurationDescriptor *config = audioInterface->getConfigurationDescriptor();
     const StandardUSB::InterfaceDescriptor *iface = nullptr;
     while ((iface = StandardUSB::getNextInterfaceDescriptor(
@@ -454,9 +448,9 @@ bool ScufValorDriver::wakeController()
     if (ok) {
         // Not send(): start() would hang, and the boot with it, if the
         // controller did not accept a packet
-        reply(kDescribe, sizeof(kDescribe));    // its announce can be missed
         reply(kPowerOn, sizeof(kPowerOn));
         reply(kLedOn, sizeof(kLedOn));
+        reply(kAuthDone, sizeof(kAuthDone));
     }
     IOLockUnlock(outLock);
     return ok;
@@ -552,7 +546,7 @@ void ScufValorDriver::handleReport(const uint8_t *data, uint32_t length)
     tracePacket(data, length);
 
     if (length >= kHeaderSize &&
-        ((data[1] & kGipSenderMask) != 0 || data[0] == kGipIdentify)) {
+        ((data[1] & kGipSenderMask) != 0 || data[0] == kGipIdentify || data[0] == kGipStatus)) {
         handleGip(data, length);
         return;
     }
@@ -693,10 +687,11 @@ void ScufValorDriver::handleGip(const uint8_t *data, uint32_t length)
         forgetHeadset();
         requestIdentity(sender);
     } else if (header.command == kGipStatus && header.length >= 1) {
-        if (!(payload[0] & kGipConnected)) {
+        const bool described = sender == 0 ? controllerDescribed : accessoryDescribed;
+        if (sender != 0 && !(payload[0] & kGipConnected)) {
             forgetHeadset();
-        } else if (!identified) {
-            requestIdentity(sender);    // its announce came before we were listening
+        } else if (!described && identitySize == 0) {
+            requestIdentity(sender);    // its announce or its description was missed
         }
     }
 }
@@ -709,9 +704,8 @@ void ScufValorDriver::requestIdentity(uint8_t sender)
 
 void ScufValorDriver::publishDescription(uint8_t sender, const uint8_t *payload, uint32_t length)
 {
-    if (sender != 0) {
-        identified = true;
-    }
+    bool &described = sender == 0 ? controllerDescribed : accessoryDescribed;
+    described = true;
     setProperty(sender == 0 ? "ControllerDescription" : "AccessoryDescription",
                 const_cast<uint8_t *>(payload), length);
 
@@ -727,7 +721,7 @@ void ScufValorDriver::publishDescription(uint8_t sender, const uint8_t *payload,
 
 void ScufValorDriver::forgetHeadset()
 {
-    identified = false;
+    accessoryDescribed = false;
     identitySize = 0;
     removeProperty("AccessoryDescription");
     removeProperty("HeadsetFormats");
@@ -746,8 +740,8 @@ void ScufValorDriver::sendAck(const GipHeader &header, uint32_t remaining)
     reply(ack, sizeof(ack));
 }
 
-// Asynchronous, for use where blocking is not allowed. The limit bounds memory use if the
-// controller stops accepting data.
+// Asynchronous, for use where blocking is not allowed. The limit bounds memory
+// use if the controller stops accepting data.
 void ScufValorDriver::reply(const uint8_t *data, uint32_t length)
 {
     if (pendingReplies >= kMaxReplies) {
