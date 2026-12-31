@@ -462,7 +462,9 @@ void ScufValorDriver::publishIdentity(const uint8_t *payload)
 
 void ScufValorDriver::handleReport(const uint8_t *data, uint32_t length)
 {
-    if (length >= kHeaderSize + kAnnounceSize && data[0] == 0x02 && data[3] == kAnnounceSize) {
+    // Low 4 bits of byte 1 are the sender: 0 = controller, others = accessories
+    if (length >= kHeaderSize + kAnnounceSize && data[0] == 0x02 &&
+        (data[1] & 0x0f) == 0 && data[3] == kAnnounceSize) {
         publishIdentity(data + kHeaderSize);
         return;
     }
