@@ -30,10 +30,13 @@
 #include <IOKit/usb/IOUSBHostPipe.h>
 #include <IOKit/usb/StandardUSB.h>
 
+#include "Gip.h"
+
 #define LOG(fmt, ...) IOLog("ScufValorDriver: " fmt "\n", ##__VA_ARGS__)
 
 static const uint32_t kInputSize = 64;
-static const uint32_t kAckSize = 13;
+static const SInt32 kMaxReplies = 8;
+static const uint32_t kIdentityMax = 2048;
 static const uint32_t kMaxReadErrors = 5;
 static const uint32_t kGuideBit = 1u << 16;
 static const uint32_t kShareBit = 1u << 17;
@@ -41,6 +44,10 @@ static const uint32_t kShareFromEnd = 18;
 static const uint32_t kShareMinSize = 36;    // below this, Share would overlap the sticks
 static const uint32_t kHeaderSize = 4;
 static const uint32_t kAnnounceSize = 28;
+static const uint8_t kDataInterface = 0;
+static const uint8_t kAudioInterface = 1;
+static const uint8_t kAudioOff = 0;         // alternate settings of the audio interface
+static const uint8_t kAudioOn = 1;
 
 static const uint8_t kPowerOn[] = { 0x05, 0x20, 0x01, 0x01, 0x00 };
 static const uint8_t kLedOn[]   = { 0x0a, 0x20, 0x02, 0x03, 0x00, 0x01, 0x14 };
@@ -181,18 +188,21 @@ public:
 private:
     IOUSBHostDevice *device;
     IOUSBHostInterface *interface;
+    IOUSBHostInterface *audioInterface;     // null if the controller has none
     IOUSBHostPipe *inPipe;
     IOUSBHostPipe *outPipe;
     IOBufferMemoryDescriptor *inBuffer;
-    IOBufferMemoryDescriptor *ackBuffer;
     IOBufferMemoryDescriptor *reportBuffer;
     IOUSBHostCompletion inCompletion;
-    IOUSBHostCompletion ackCompletion;
     ScufValorGamepad *gamepad;
     Input input;
     XboxReport lastSent;
     uint32_t readErrors;
-    bool ackBusy;
+    volatile SInt32 pendingReplies;
+    uint8_t identity[kIdentityMax];         // accessory description, received in chunks
+    uint32_t identitySize;                  // 0 when no transfer is in progress
+    uint8_t identitySender;
+    bool identified;
     bool closing;
     bool asleep;
     uint8_t outputSeq;
@@ -201,18 +211,26 @@ private:
 
     bool setUp();
     void shutDown();
+    IOUSBHostInterface *copyInterface(uint8_t number);
     bool findPipes();
+    void findAudio();
+    void publishEndpoint(const char *name, const StandardUSB::EndpointDescriptor *ep);
     bool wakeController();
     IOReturn send(const uint8_t *data, uint32_t length);
     IOReturn writeRumbleLocked(uint8_t strong, uint8_t weak);
     IOReturn queueRead();
     void handleReport(const uint8_t *data, uint32_t length);
     void publishIdentity(const uint8_t *payload);
-    void sendAck(uint8_t sequence);
+    void handleAccessory(const uint8_t *data, uint32_t length);
+    void requestIdentity(uint8_t sender);
+    void publishHeadset(const uint8_t *payload, uint32_t length);
+    void forgetHeadset();
+    void sendAck(const GipHeader &header, uint32_t remaining);
+    void reply(const uint8_t *data, uint32_t length);
     ScufValorGamepad *createGamepad();
     void postReport();
     static void readDone(void *owner, void *parameter, IOReturn status, uint32_t bytes);
-    static void ackDone(void *owner, void *parameter, IOReturn status, uint32_t bytes);
+    static void replyDone(void *owner, void *parameter, IOReturn status, uint32_t bytes);
 };
 
 OSDefineMetaClassAndStructors(ScufValorDriver, IOService)
@@ -299,40 +317,100 @@ bool ScufValorDriver::setUp()
         return false;
     }
 
-    OSIterator *iterator = device->getChildIterator(gIOServicePlane);
-    if (!iterator) {
-        return false;
-    }
-    while (OSObject *child = iterator->getNextObject()) {
-        IOUSBHostInterface *found = OSDynamicCast(IOUSBHostInterface, child);
-        if (found && found->getInterfaceDescriptor()->bInterfaceNumber == 0) {
-            found->retain();
-            interface = found;
-            break;
-        }
-    }
-    iterator->release();
-
+    interface = copyInterface(kDataInterface);
     if (!interface || !interface->open(this) || !findPipes()) {
         LOG("could not set up interface 0");
         return false;
     }
+    findAudio();
 
     inBuffer = IOBufferMemoryDescriptor::withCapacity(kInputSize, kIODirectionIn);
-    ackBuffer = IOBufferMemoryDescriptor::withCapacity(kAckSize, kIODirectionInOut);
     reportBuffer = IOBufferMemoryDescriptor::withCapacity(sizeof(XboxReport), kIODirectionInOut);
     gamepad = createGamepad();
-    if (!inBuffer || !ackBuffer || !reportBuffer || !gamepad) {
+    if (!inBuffer || !reportBuffer || !gamepad) {
         return false;
     }
     inCompletion.owner = this;
     inCompletion.action = &ScufValorDriver::readDone;
     inCompletion.parameter = nullptr;
-    ackCompletion.owner = this;
-    ackCompletion.action = &ScufValorDriver::ackDone;
-    ackCompletion.parameter = nullptr;
 
     return wakeController();
+}
+
+IOUSBHostInterface *ScufValorDriver::copyInterface(uint8_t number)
+{
+    OSIterator *iterator = device->getChildIterator(gIOServicePlane);
+    if (!iterator) {
+        return nullptr;
+    }
+
+    IOUSBHostInterface *result = nullptr;
+    while (OSObject *child = iterator->getNextObject()) {
+        IOUSBHostInterface *found = OSDynamicCast(IOUSBHostInterface, child);
+        if (found && found->getInterfaceDescriptor()->bInterfaceNumber == number) {
+            found->retain();
+            result = found;
+            break;
+        }
+    }
+    iterator->release();
+    return result;
+}
+
+void ScufValorDriver::publishEndpoint(const char *name, const StandardUSB::EndpointDescriptor *ep)
+{
+    const uint8_t speed = device->getSpeed();
+    char key[32];
+
+    snprintf(key, sizeof(key), "%sEndpoint", name);
+    setProperty(key, ep->bEndpointAddress, 8);
+    snprintf(key, sizeof(key), "%sPacketSize", name);
+    setProperty(key, StandardUSB::getEndpointMaxPacketSize(speed, ep), 16);
+    snprintf(key, sizeof(key), "%sIntervalMs", name);
+    setProperty(key, StandardUSB::getEndpointIntervalFrames(speed, ep), 32);
+}
+
+// The gamepad works without audio, so nothing here is fatal
+void ScufValorDriver::findAudio()
+{
+    audioInterface = copyInterface(kAudioInterface);
+    if (!audioInterface) {
+        LOG("no audio interface");
+        return;
+    }
+    if (!audioInterface->open(this)) {
+        LOG("could not open the audio interface");
+        OSSafeReleaseNULL(audioInterface);
+        return;
+    }
+
+    // Some third-party controllers need this even though it is the default (xone)
+    const IOReturn result = audioInterface->selectAlternateSetting(kAudioOff);
+    if (result != kIOReturnSuccess) {
+        LOG("could not turn audio off: 0x%08x", result);
+    }
+
+    const StandardUSB::ConfigurationDescriptor *config = audioInterface->getConfigurationDescriptor();
+    const StandardUSB::InterfaceDescriptor *iface = nullptr;
+    while ((iface = StandardUSB::getNextInterfaceDescriptor(
+                config, reinterpret_cast<const StandardUSB::Descriptor *>(iface)))) {
+        if (iface->bInterfaceNumber == kAudioInterface && iface->bAlternateSetting == kAudioOn) {
+            break;
+        }
+    }
+    if (!iface) {
+        LOG("the audio interface has no active setting");
+        return;
+    }
+
+    const StandardUSB::EndpointDescriptor *ep = nullptr;
+    while ((ep = StandardUSB::getNextEndpointDescriptor(
+                config, iface, reinterpret_cast<const StandardUSB::Descriptor *>(ep)))) {
+        if ((ep->bmAttributes & 0x03) != 0x01) {
+            continue;   // not an isochronous endpoint
+        }
+        publishEndpoint((ep->bEndpointAddress & 0x80) ? "AudioInput" : "AudioOutput", ep);
+    }
 }
 
 bool ScufValorDriver::findPipes()
@@ -357,11 +435,7 @@ bool ScufValorDriver::findPipes()
         }
         *slot = interface->copyPipe(ep->bEndpointAddress);
 
-        setProperty(isInput ? "InputEndpoint" : "OutputEndpoint", ep->bEndpointAddress, 8);
-        setProperty(isInput ? "InputPacketSize" : "OutputPacketSize",
-                    StandardUSB::getEndpointMaxPacketSize(speed, ep), 16);
-        setProperty(isInput ? "InputIntervalMs" : "OutputIntervalMs",
-                    StandardUSB::getEndpointIntervalFrames(speed, ep), 32);
+        publishEndpoint(isInput ? "Input" : "Output", ep);
     }
     return inPipe && outPipe;
 }
@@ -465,16 +539,23 @@ void ScufValorDriver::publishIdentity(const uint8_t *payload)
 
 void ScufValorDriver::handleReport(const uint8_t *data, uint32_t length)
 {
-    // Low 4 bits of byte 1 are the sender: 0 = controller, others = accessories
-    if (length >= kHeaderSize + kAnnounceSize && data[0] == 0x02 &&
-        (data[1] & 0x0f) == 0 && data[3] == kAnnounceSize) {
+    if (length >= kHeaderSize && (data[1] & kGipSenderMask) != 0) {
+        handleAccessory(data, length);
+        return;
+    }
+
+    if (length >= kHeaderSize + kAnnounceSize && data[0] == kGipAnnounce &&
+        data[3] == kAnnounceSize) {
         publishIdentity(data + kHeaderSize);
         return;
     }
 
     if (length >= 5 && data[0] == 0x07) {           // Xbox button
         if (data[1] == 0x30) {
-            sendAck(data[2]);
+            GipHeader header;
+            if (gipReadHeader(data, length, header)) {
+                sendAck(header, 0);
+            }
         }
         input.state = (input.state & ~kGuideBit) | ((data[4] & 0x01) ? kGuideBit : 0);
     } else if (length >= 18 && data[0] == 0x20) {   // everything else
@@ -538,20 +619,132 @@ ScufValorGamepad *ScufValorDriver::createGamepad()
     return pad;
 }
 
-void ScufValorDriver::sendAck(uint8_t sequence)
+void ScufValorDriver::handleAccessory(const uint8_t *data, uint32_t length)
 {
-    if (ackBusy) {
+    GipHeader header;
+    if (!gipReadHeader(data, length, header)) {
         return;
     }
-    const uint8_t ack[kAckSize] = { 0x01, 0x20, sequence, 0x09, 0x00, 0x07, 0x20,
-                                    0x02, 0x00, 0x00, 0x00, 0x00, 0x00 };
-    ackBuffer->writeBytes(0, ack, kAckSize);
-    ackBusy = outPipe->io(ackBuffer, kAckSize, &ackCompletion, 0) == kIOReturnSuccess;
+    const uint8_t sender = header.options & kGipSenderMask;
+    const uint8_t *payload = data + header.size;
+    const bool isIdentity = header.command == kGipIdentify;
+
+    if (isIdentity && (header.options & kGipChunkStart)) {
+        identitySize = header.offset <= kIdentityMax ? header.offset : 0;
+        identitySender = sender;
+        if (identitySize == 0) {
+            LOG("unexpected accessory description size: %u", header.offset);
+        }
+    }
+    if (header.options & kGipChunkStart) {
+        header.offset = 0;      // it was the total length
+    }
+
+    const bool inTransfer = isIdentity && identitySize != 0 && sender == identitySender;
+    const uint32_t end = header.offset + header.length;
+    if (header.options & kGipNeedsAck) {
+        sendAck(header, inTransfer && end < identitySize ? identitySize - end : 0);
+    }
+
+    if (header.options & kGipChunk) {
+        if (!inTransfer || end > identitySize) {
+            return;
+        }
+        if (header.length != 0) {
+            memcpy(identity + header.offset, payload, header.length);
+            return;
+        }
+        // An empty chunk ends the transfer
+        publishHeadset(identity, identitySize);
+        identitySize = 0;
+        return;
+    }
+
+    if (isIdentity) {
+        publishHeadset(payload, header.length);
+    } else if (header.command == kGipAnnounce) {
+        forgetHeadset();
+        requestIdentity(sender);
+    } else if (header.command == kGipStatus && header.length >= 1) {
+        if (!(payload[0] & kGipConnected)) {
+            forgetHeadset();
+        } else if (!identified) {
+            requestIdentity(sender);    // its announce came before we were listening
+        }
+    }
 }
 
-void ScufValorDriver::ackDone(void *owner, void *, IOReturn, uint32_t)
+void ScufValorDriver::requestIdentity(uint8_t sender)
 {
-    static_cast<ScufValorDriver *>(owner)->ackBusy = false;
+    const uint8_t request[] = { kGipIdentify, static_cast<uint8_t>(kGipInternal | sender), 0x01, 0x00 };
+    reply(request, sizeof(request));
+}
+
+void ScufValorDriver::publishHeadset(const uint8_t *payload, uint32_t length)
+{
+    identified = true;
+    setProperty("AccessoryDescription", const_cast<uint8_t *>(payload), length);
+
+    uint8_t count = 0;
+    const uint8_t *formats = gipAudioFormats(payload, length, count);
+    if (!formats) {
+        LOG("accessory without audio");
+        return;
+    }
+    setProperty("HeadsetFormats", const_cast<uint8_t *>(formats), count * 2u);
+}
+
+void ScufValorDriver::forgetHeadset()
+{
+    identified = false;
+    identitySize = 0;
+    removeProperty("AccessoryDescription");
+    removeProperty("HeadsetFormats");
+}
+
+void ScufValorDriver::sendAck(const GipHeader &header, uint32_t remaining)
+{
+    const uint8_t options = kGipInternal | (header.options & kGipSenderMask);
+    const uint32_t received = header.offset + header.length;
+    const uint8_t ack[] = {
+        kGipAcknowledge, options, header.sequence, 0x09,
+        0x00, header.command, options,
+        static_cast<uint8_t>(received), static_cast<uint8_t>(received >> 8), 0x00, 0x00,
+        static_cast<uint8_t>(remaining), static_cast<uint8_t>(remaining >> 8)
+    };
+    reply(ack, sizeof(ack));
+}
+
+// Asynchronous, for use in read completions. The limit bounds memory use if the
+// controller stops accepting data.
+void ScufValorDriver::reply(const uint8_t *data, uint32_t length)
+{
+    if (pendingReplies >= kMaxReplies) {
+        LOG("too many replies pending");
+        return;
+    }
+    IOBufferMemoryDescriptor *buffer =
+        IOBufferMemoryDescriptor::withBytes(data, length, kIODirectionOut);
+    if (!buffer) {
+        return;
+    }
+
+    IOUSBHostCompletion completion = {};
+    completion.owner = this;
+    completion.action = &ScufValorDriver::replyDone;
+    completion.parameter = buffer;
+
+    OSIncrementAtomic(&pendingReplies);
+    if (outPipe->io(buffer, length, &completion, 0) != kIOReturnSuccess) {
+        OSDecrementAtomic(&pendingReplies);
+        buffer->release();
+    }
+}
+
+void ScufValorDriver::replyDone(void *owner, void *parameter, IOReturn, uint32_t)
+{
+    OSDecrementAtomic(&static_cast<ScufValorDriver *>(owner)->pendingReplies);
+    static_cast<IOBufferMemoryDescriptor *>(parameter)->release();
 }
 
 static void abortPipe(IOUSBHostPipe *pipe)
@@ -611,8 +804,11 @@ void ScufValorDriver::shutDown()
         OSSafeReleaseNULL(gamepad);
     }
     OSSafeReleaseNULL(inBuffer);
-    OSSafeReleaseNULL(ackBuffer);
     OSSafeReleaseNULL(reportBuffer);
+    if (audioInterface) {
+        audioInterface->close(this);
+        OSSafeReleaseNULL(audioInterface);
+    }
     if (interface) {
         interface->close(this);
         OSSafeReleaseNULL(interface);

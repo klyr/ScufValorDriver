@@ -16,11 +16,11 @@ CXXFLAGS := $(FLAGS) -std=c++17 -fapple-kext -fno-exceptions -fno-rtti \
 	-Wno-deprecated-declarations -Wno-inconsistent-missing-override \
 	-Wno-builtin-macro-redefined '-D__has_include(x)=0'
 
-.PHONY: all install uninstall clean
+.PHONY: all test install uninstall clean
 
 all: $(KEXT) $(TOOL)
 
-build/$(NAME).o: src/$(NAME).cpp
+build/$(NAME).o: src/$(NAME).cpp src/Gip.h
 	@mkdir -p build
 	clang $(CXXFLAGS) -c $< -o $@
 
@@ -42,6 +42,11 @@ $(KEXT): build/$(NAME).o build/kmod_info.o src/Info.plist
 $(TOOL): tools/scuf.swift
 	@mkdir -p build
 	swiftc -O $< -o $@
+
+test:
+	@mkdir -p build
+	clang++ -std=c++17 -Wall -Wextra -fsanitize=address,undefined tests/gip_test.cpp -o build/gip_test
+	./build/gip_test
 
 install: all
 	rm -rf $(INSTALLED)

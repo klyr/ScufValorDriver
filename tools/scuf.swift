@@ -118,6 +118,16 @@ func showUSB(_ device: io_service_t) {
     IOObjectRelease(iterator)
 }
 
+// Pairs of bytes: microphone format, headphone format
+func audioFormats(_ data: Data) -> String {
+    let names: [UInt8: String] = [0x05: "16 kHz mono", 0x09: "24 kHz mono", 0x10: "48 kHz stereo"]
+    let name = { (code: UInt8) in names[code] ?? String(format: "unknown 0x%02x", code) }
+    let bytes = [UInt8](data)
+    return stride(from: 0, to: bytes.count - 1, by: 2)
+        .map { "\(name(bytes[$0 + 1])) (mic \(name(bytes[$0])))" }
+        .joined(separator: ", ")
+}
+
 func showDriver(_ driver: io_service_t) {
     let get = { property(driver, $0) }
     print("Controller")
@@ -125,14 +135,19 @@ func showDriver(_ driver: io_service_t) {
     row("Hardware version", get("HardwareVersion"))
     row("Address", get("ControllerAddress"))
     row("Power requested", (get("MaxPowerMa") as? Int).map { "\($0) mA" })
-    for side in ["Input", "Output"] {
-        print("\(side) endpoint")
+    let endpoints = [("Input", "Input"), ("Output", "Output"),
+                     ("AudioInput", "Audio input"), ("AudioOutput", "Audio output")]
+    for (side, title) in endpoints {
+        print("\(title) endpoint")
         row("Address", hex(get("\(side)Endpoint")))
         row("Packet size", (get("\(side)PacketSize") as? Int).map { "\($0) bytes" })
         row("Polling interval", (get("\(side)IntervalMs") as? Int).map {
             "\($0) ms (\(1000 / max($0, 1)) Hz)"
         })
     }
+    print("Headset")
+    row("Description size", (get("AccessoryDescription") as? Data).map { "\($0.count) bytes" })
+    row("Formats", (get("HeadsetFormats") as? Data).map(audioFormats))
 }
 
 func details() {
