@@ -50,6 +50,7 @@ static const uint8_t kAudioInterface = 1;
 static const uint8_t kAudioOff = 0;         // alternate settings of the audio interface
 static const uint8_t kAudioOn = 1;
 
+static const uint8_t kDescribe[] = { kGipIdentify, kGipInternal, 0x01, 0x00 };
 static const uint8_t kPowerOn[] = { 0x05, 0x20, 0x01, 0x01, 0x00 };
 static const uint8_t kLedOn[]   = { 0x0a, 0x20, 0x02, 0x03, 0x00, 0x01, 0x14 };
 
@@ -449,7 +450,9 @@ bool ScufValorDriver::wakeController()
     IOLockLock(outLock);
     readErrors = 0;
     outputSeq = 0;
+    // Its announce can be missed, so do not wait for it to ask for the description
     const bool ok = queueRead() == kIOReturnSuccess &&
+                    send(kDescribe, sizeof(kDescribe)) == kIOReturnSuccess &&
                     send(kPowerOn, sizeof(kPowerOn)) == kIOReturnSuccess &&
                     send(kLedOn, sizeof(kLedOn)) == kIOReturnSuccess;
     IOLockUnlock(outLock);
