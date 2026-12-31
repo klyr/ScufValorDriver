@@ -13,14 +13,16 @@ FLAGS := $(ARCH) -isysroot $(SDK) -mkernel -DKERNEL -DAPPLE -DNeXT \
 # __has_include is disabled to keep DriverKit headers out of the kext
 CXXFLAGS := $(FLAGS) -std=c++17 -fapple-kext -fno-exceptions -fno-rtti \
 	-fno-stack-protector -fno-c++-static-destructors \
-	-Wno-deprecated-declarations -Wno-inconsistent-missing-override \
+	-Wno-deprecated-declarations -Wno-cpp -Wno-inconsistent-missing-override \
 	-Wno-builtin-macro-redefined '-D__has_include(x)=0'
 
 .PHONY: all test install uninstall clean
 
 all: $(KEXT) $(TOOL)
 
-build/$(NAME).o: src/$(NAME).cpp src/Gip.h
+OBJECTS := build/$(NAME).o build/ScufValorAudio.o
+
+build/%.o: src/%.cpp src/Gip.h src/ScufValorAudio.h
 	@mkdir -p build
 	clang $(CXXFLAGS) -c $< -o $@
 
@@ -28,12 +30,12 @@ build/kmod_info.o: src/kmod_info.c Makefile
 	@mkdir -p build
 	clang $(FLAGS) -DKEXT_VERSION='"$(VERSION)"' -c $< -o $@
 
-$(KEXT): build/$(NAME).o build/kmod_info.o src/Info.plist
+$(KEXT): $(OBJECTS) build/kmod_info.o src/Info.plist
 	rm -rf $@
 	mkdir -p $@/Contents/MacOS
 	clang -arch x86_64 -isysroot $(SDK) -bundle -nostdlib -Wl,-kext \
 		-o $@/Contents/MacOS/$(NAME) \
-		build/$(NAME).o -lkmodc++ build/kmod_info.o -lkmod -lcc_kext
+		$(OBJECTS) -lkmodc++ build/kmod_info.o -lkmod -lcc_kext
 	cp src/Info.plist $@/Contents/
 	plutil -replace CFBundleVersion -string $(VERSION) $@/Contents/Info.plist
 	plutil -replace CFBundleShortVersionString -string $(VERSION) $@/Contents/Info.plist

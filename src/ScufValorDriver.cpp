@@ -24,6 +24,8 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOWorkLoop.h>
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/usb/IOUSBHostDevice.h>
 #include <IOKit/usb/IOUSBHostInterface.h>
@@ -31,6 +33,7 @@
 #include <IOKit/usb/StandardUSB.h>
 
 #include "Gip.h"
+#include "ScufValorAudio.h"
 
 #define LOG(fmt, ...) IOLog("ScufValorDriver: " fmt "\n", ##__VA_ARGS__)
 
@@ -47,7 +50,10 @@ static const uint32_t kHeaderSize = 4;
 static const uint32_t kAnnounceSize = 28;
 static const uint8_t kDataInterface = 0;
 static const uint8_t kAudioInterface = 1;
-static const uint8_t kAudioOn = 1;          // alternate setting of the audio interface
+static const uint8_t kAudioOff = 0;         // alternate settings of the audio interface
+static const uint8_t kAudioOn = 1;
+static const uint32_t kHeadsetDelayMs = 1000;       // xone waits this long between steps
+static const uint32_t kHeadsetTimeoutMs = 3000;     // then go on without an answer
 
 static const uint8_t kPowerOn[] = { 0x05, 0x20, 0x01, 0x01, 0x00 };
 static const uint8_t kLedOn[]   = { 0x0a, 0x20, 0x02, 0x03, 0x00, 0x01, 0x14 };
@@ -56,6 +62,16 @@ static const uint8_t kAuthDone[] = { 0x06, 0x20, 0x03, 0x02, 0x01, 0x00 };  // f
 static IOPMPowerState kPowerStates[] = {
     { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
     { kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
+};
+
+// Headset setup, in order. An answer from the headset starts the next step early.
+enum HeadsetStep : UInt32 {
+    kHeadsetIdle,
+    kHeadsetEnable,     // turn on the USB audio interface
+    kHeadsetFormat,     // propose the audio format
+    kHeadsetPower,
+    kHeadsetPlay,       // set the volume and publish the sound output
+    kHeadsetStop
 };
 
 // State bits follow input bytes 4 and 5; bit 16 is the Xbox button, bit 17 Share
@@ -190,6 +206,13 @@ private:
     IOUSBHostDevice *device;
     IOUSBHostInterface *interface;
     IOUSBHostInterface *audioInterface;     // null if the controller has none
+    uint8_t audioEndpoint;                  // 0 if there is none
+    IOWorkLoop *headsetLoop;                // every headset step runs on it
+    IOTimerEventSource *headsetTimer;
+    volatile UInt32 headsetStep;
+    uint8_t headset;                        // sender number of the headset
+    uint8_t headsetFormats[2];              // microphone, headphones
+    ScufValorAudio *audio;
     IOUSBHostPipe *inPipe;
     IOUSBHostPipe *outPipe;
     IOBufferMemoryDescriptor *inBuffer;
@@ -203,7 +226,6 @@ private:
     uint8_t identity[kIdentityMax];         // description of a sender, received in chunks
     uint32_t identitySize;                  // 0 when no transfer is in progress
     uint8_t identitySender;
-    bool controllerDescribed;
     bool accessoryDescribed;
     uint8_t trace[kTraceMax];               // temporary: packets other than input
     uint32_t traceSize;
@@ -228,8 +250,14 @@ private:
     void tracePacket(const uint8_t *data, uint32_t length);
     void handleGip(const uint8_t *data, uint32_t length);
     void requestIdentity(uint8_t sender);
-    void publishDescription(uint8_t sender, const uint8_t *payload, uint32_t length);
+    void addHeadset(uint8_t sender, const uint8_t *payload, uint32_t length);
     void forgetHeadset();
+    void handleAudio(uint8_t sender, const uint8_t *payload, uint32_t length);
+    void scheduleHeadset(HeadsetStep step, uint32_t delayMs);
+    void runHeadsetStep();
+    bool startAudio();
+    void stopAudio();
+    void stopTraffic();
     void sendAck(const GipHeader &header, uint32_t remaining);
     void reply(const uint8_t *data, uint32_t length);
     ScufValorGamepad *createGamepad();
@@ -408,7 +436,23 @@ void ScufValorDriver::findAudio()
         if ((ep->bmAttributes & 0x03) != 0x01) {
             continue;   // not an isochronous endpoint
         }
-        publishEndpoint((ep->bEndpointAddress & 0x80) ? "AudioInput" : "AudioOutput", ep);
+        const bool isInput = ep->bEndpointAddress & 0x80;
+        publishEndpoint(isInput ? "AudioInput" : "AudioOutput", ep);
+        if (!isInput) {
+            audioEndpoint = ep->bEndpointAddress;
+        }
+    }
+
+    headsetLoop = IOWorkLoop::workLoop();
+    headsetTimer = IOTimerEventSource::timerEventSource(
+        this, [](OSObject *owner, IOTimerEventSource *) {
+            static_cast<ScufValorDriver *>(owner)->runHeadsetStep();
+        });
+    if (!headsetLoop || !headsetTimer ||
+        headsetLoop->addEventSource(headsetTimer) != kIOReturnSuccess) {
+        LOG("could not prepare for a headset");
+        OSSafeReleaseNULL(headsetTimer);
+        OSSafeReleaseNULL(headsetLoop);
     }
 }
 
@@ -545,8 +589,7 @@ void ScufValorDriver::handleReport(const uint8_t *data, uint32_t length)
 {
     tracePacket(data, length);
 
-    if (length >= kHeaderSize &&
-        ((data[1] & kGipSenderMask) != 0 || data[0] == kGipIdentify || data[0] == kGipStatus)) {
+    if (length >= kHeaderSize && (data[1] & kGipSenderMask) != 0) {
         handleGip(data, length);
         return;
     }
@@ -554,7 +597,6 @@ void ScufValorDriver::handleReport(const uint8_t *data, uint32_t length)
     if (length >= kHeaderSize + kAnnounceSize && data[0] == kGipAnnounce &&
         data[3] == kAnnounceSize) {
         publishIdentity(data + kHeaderSize);
-        requestIdentity(0);
         return;
     }
 
@@ -676,23 +718,24 @@ void ScufValorDriver::handleGip(const uint8_t *data, uint32_t length)
             return;
         }
         // An empty chunk ends the transfer
-        publishDescription(sender, identity, identitySize);
+        addHeadset(sender, identity, identitySize);
         identitySize = 0;
         return;
     }
 
     if (isIdentity) {
-        publishDescription(sender, payload, header.length);
+        addHeadset(sender, payload, header.length);
     } else if (header.command == kGipAnnounce) {
         forgetHeadset();
         requestIdentity(sender);
     } else if (header.command == kGipStatus && header.length >= 1) {
-        const bool described = sender == 0 ? controllerDescribed : accessoryDescribed;
-        if (sender != 0 && !(payload[0] & kGipConnected)) {
+        if (!(payload[0] & kGipConnected)) {
             forgetHeadset();
-        } else if (!described && identitySize == 0) {
+        } else if (!accessoryDescribed && identitySize == 0) {
             requestIdentity(sender);    // its announce or its description was missed
         }
+    } else if (header.command == kGipAudio) {
+        handleAudio(sender, payload, header.length);
     }
 }
 
@@ -702,21 +745,30 @@ void ScufValorDriver::requestIdentity(uint8_t sender)
     reply(request, sizeof(request));
 }
 
-void ScufValorDriver::publishDescription(uint8_t sender, const uint8_t *payload, uint32_t length)
+void ScufValorDriver::addHeadset(uint8_t sender, const uint8_t *payload, uint32_t length)
 {
-    bool &described = sender == 0 ? controllerDescribed : accessoryDescribed;
-    described = true;
-    setProperty(sender == 0 ? "ControllerDescription" : "AccessoryDescription",
-                const_cast<uint8_t *>(payload), length);
+    accessoryDescribed = true;
+    setProperty("AccessoryDescription", const_cast<uint8_t *>(payload), length);
 
     uint8_t count = 0;
     const uint8_t *formats = gipAudioFormats(payload, length, count);
     if (!formats) {
-        LOG("no audio formats from sender %u", sender);
+        LOG("accessory without audio");
         return;
     }
-    setProperty(sender == 0 ? "ControllerFormats" : "HeadsetFormats",
-                const_cast<uint8_t *>(formats), count * 2u);
+    setProperty("HeadsetFormats", const_cast<uint8_t *>(formats), count * 2u);
+
+    for (uint8_t i = 0; i < count; i++) {
+        if (formats[2 * i + 1] != kGipStereo48k) {
+            continue;
+        }
+        headset = sender;
+        headsetFormats[0] = formats[2 * i];
+        headsetFormats[1] = formats[2 * i + 1];
+        scheduleHeadset(kHeadsetEnable, 0);
+        return;
+    }
+    LOG("the headset does not support 48 kHz stereo");
 }
 
 void ScufValorDriver::forgetHeadset()
@@ -725,6 +777,145 @@ void ScufValorDriver::forgetHeadset()
     identitySize = 0;
     removeProperty("AccessoryDescription");
     removeProperty("HeadsetFormats");
+    scheduleHeadset(kHeadsetStop, 0);
+}
+
+void ScufValorDriver::handleAudio(uint8_t sender, const uint8_t *payload, uint32_t length)
+{
+    if (sender != headset || length < 1) {
+        return;
+    }
+
+    // Each answer counts only while it is awaited: the next step is then pending
+    if (payload[0] == kGipAudioFormat && length >= 3 && headsetStep == kHeadsetPower) {
+        if (payload[1] != headsetFormats[0] || payload[2] != headsetFormats[1]) {
+            LOG("the headset wants format %02x/%02x", payload[1], payload[2]);
+            scheduleHeadset(kHeadsetStop, 0);
+            return;
+        }
+        scheduleHeadset(kHeadsetPower, kHeadsetDelayMs);
+    } else if (payload[0] == kGipAudioVolume && headsetStep == kHeadsetPlay) {
+        scheduleHeadset(kHeadsetPlay, 0);
+    }
+}
+
+void ScufValorDriver::scheduleHeadset(HeadsetStep step, uint32_t delayMs)
+{
+    if (!headsetTimer || closing || asleep) {
+        return;
+    }
+    headsetStep = step;
+    headsetTimer->setTimeoutMS(delayMs);
+}
+
+// On headsetLoop, where blocking is allowed
+void ScufValorDriver::runHeadsetStep()
+{
+    if (closing || asleep) {
+        return;
+    }
+    const UInt32 step = headsetStep;
+    const uint8_t options = kGipInternal | headset;
+    UInt32 next = kHeadsetIdle;
+    uint32_t delayMs = 0;
+
+    switch (step) {
+    case kHeadsetEnable: {
+        stopAudio();
+        const IOReturn result = audioInterface->selectAlternateSetting(kAudioOn);
+        if (result != kIOReturnSuccess) {
+            LOG("could not turn audio on: 0x%08x", result);
+            setProperty("HeadsetState", "USB audio failed");
+            break;
+        }
+        setProperty("HeadsetState", "USB audio on");
+        next = kHeadsetFormat;
+        delayMs = kHeadsetDelayMs;
+        break;
+    }
+    case kHeadsetFormat: {
+        const uint8_t packet[] = { kGipAudio, options, 0x01, 0x03,
+                                   kGipAudioFormat, headsetFormats[0], headsetFormats[1] };
+        reply(packet, sizeof(packet));
+        setProperty("HeadsetState", "format proposed");
+        next = kHeadsetPower;
+        delayMs = kHeadsetTimeoutMs;
+        break;
+    }
+    case kHeadsetPower: {
+        const uint8_t packet[] = { kGipPower, options, 0x02, 0x01, 0x00 };
+        reply(packet, sizeof(packet));
+        setProperty("HeadsetState", "powered on");
+        next = kHeadsetPlay;
+        delayMs = kHeadsetTimeoutMs;
+        break;
+    }
+    case kHeadsetPlay: {
+        // Not muted, then headphones, chat and microphone levels. macOS sets the volume.
+        const uint8_t packet[] = { kGipAudio, options, 0x03, 0x08,
+                                   kGipAudioVolume, 0x04, 100, 50, 100, 0x00, 0x00, 0x00 };
+        reply(packet, sizeof(packet));
+        const bool ok = startAudio();
+        setProperty("HeadsetState", ok ? "ready" : "sound output failed");
+        break;
+    }
+    case kHeadsetStop:
+        stopAudio();
+        removeProperty("HeadsetState");
+        break;
+    default:
+        return;
+    }
+
+    // Unless the headset came, went or answered in the meantime
+    if (OSCompareAndSwap(step, next, &headsetStep) && next != kHeadsetIdle) {
+        headsetTimer->setTimeoutMS(delayMs);
+    }
+}
+
+bool ScufValorDriver::startAudio()
+{
+    if (audioEndpoint == 0) {
+        return false;
+    }
+    IOUSBHostPipe *pipe = audioInterface->copyPipe(audioEndpoint);
+    if (!pipe) {
+        LOG("no audio pipe");
+        return false;
+    }
+
+    audio = OSTypeAlloc(ScufValorAudio);
+    if (!audio || !audio->init(nullptr) || !audio->attach(this)) {
+        OSSafeReleaseNULL(audio);
+        pipe->release();
+        return false;
+    }
+    if (!audio->start(this)) {
+        LOG("could not create the sound output");
+        audio->detach(this);
+        OSSafeReleaseNULL(audio);
+        pipe->release();
+        return false;
+    }
+
+    const bool ok = audio->startStream(audioInterface, pipe, headset);
+    pipe->release();
+    if (!ok) {
+        stopAudio();
+    }
+    return ok;
+}
+
+// On headsetLoop. Safe to call more than once.
+void ScufValorDriver::stopAudio()
+{
+    if (!audio) {
+        return;
+    }
+    audio->stopStream();
+    audio->terminate();
+    OSSafeReleaseNULL(audio);
+    audioInterface->selectAlternateSetting(kAudioOff);     // fails if unplugged
 }
 
 void ScufValorDriver::sendAck(const GipHeader &header, uint32_t remaining)
@@ -781,6 +972,26 @@ static void abortPipe(IOUSBHostPipe *pipe)
     }
 }
 
+// The order matters: reads trigger headset steps, and those use the other pipes
+void ScufValorDriver::stopTraffic()
+{
+    if (inPipe) {
+        abortPipe(inPipe);
+    }
+    if (headsetLoop) {
+        // Waits for a step in progress, which may have set the timer again
+        headsetLoop->runAction([](OSObject *owner, void *, void *, void *, void *) {
+            ScufValorDriver *self = static_cast<ScufValorDriver *>(owner);
+            self->headsetTimer->cancelTimeout();
+            self->stopAudio();
+            return kIOReturnSuccess;
+        }, this);
+    }
+    if (outPipe) {
+        abortPipe(outPipe);
+    }
+}
+
 IOReturn ScufValorDriver::setPowerState(unsigned long ordinal, IOService *)
 {
     IOLockLock(lock);
@@ -790,11 +1001,11 @@ IOReturn ScufValorDriver::setPowerState(unsigned long ordinal, IOService *)
             writeRumbleLocked(0, 0);
         }
         asleep = true;
-        if (outPipe) {
-            abortPipe(outPipe);
-        }
+        stopTraffic();
         IOLockUnlock(outLock);
-        abortPipe(inPipe);
+        accessoryDescribed = false;     // set the headset up again after sleep
+        identitySize = 0;
+        removeProperty("HeadsetState");
         input = Input{};            // nothing stays held across sleep
         postReport();
     } else if (!closing && ordinal != 0 && asleep) {
@@ -816,11 +1027,11 @@ void ScufValorDriver::shutDown()
     if (outPipe && !asleep) {
         writeRumbleLocked(0, 0);
     }
-    if (inPipe) {
-        abortPipe(inPipe);
-    }
-    if (outPipe) {
-        abortPipe(outPipe);
+    stopTraffic();
+    if (headsetLoop) {
+        headsetLoop->removeEventSource(headsetTimer);
+        OSSafeReleaseNULL(headsetTimer);
+        OSSafeReleaseNULL(headsetLoop);
     }
     OSSafeReleaseNULL(inPipe);
     OSSafeReleaseNULL(outPipe);

@@ -54,9 +54,40 @@ static void testAudioFormats()
     assert(!gipAudioFormats(identity, sizeof(identity), count));
 }
 
+// From a SCUF Valor with a headset plugged in
+static void testRealHeadset()
+{
+    const uint8_t packet[] = {
+        0x04, 0xf1, 0x02, 0xba, 0x00, 0x6a, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x6a, 0x00, 0x59, 0x00, 0x16, 0x00, 0x1b, 0x00, 0x1e, 0x00, 0x25, 0x00,
+        0x2b, 0x00, 0x48, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x05,
+        0x00, 0x01, 0x09, 0x10, 0x06, 0x01, 0x02, 0x03, 0x04, 0x08, 0x60, 0x05, 0x01, 0x04, 0x05, 0x08
+    };
+    GipHeader h;
+    assert(gipReadHeader(packet, sizeof(packet), h));
+    assert(h.command == kGipIdentify && h.length == 58 && h.offset == 106 && h.size == 6);
+
+    uint8_t count;
+    const uint8_t *formats = gipAudioFormats(packet + h.size, h.length, count);
+    assert(formats && count == 1 && formats[0] == 0x09 && formats[1] == kGipStereo48k);
+}
+
+static void testSamplesHeader()
+{
+    uint8_t packet[kGipSamplesHeaderSize + kGipSamplesSize] = {};
+    gipWriteSamplesHeader(packet, 1, 42);
+
+    GipHeader h;
+    assert(gipReadHeader(packet, sizeof(packet), h));
+    assert(h.command == kGipSamples && h.options == 0x21 && h.sequence == 42);
+    assert(h.length == kGipSamplesSize && h.size == kGipSamplesHeaderSize);
+}
+
 int main()
 {
     testHeader();
     testAudioFormats();
+    testRealHeadset();
+    testSamplesHeader();
     puts("ok");
 }

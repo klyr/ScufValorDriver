@@ -2,8 +2,8 @@
 
 A kernel extension that makes the SCUF Valor wired controller (`1b1c:3a35`)
 appear as an Xbox Wireless Controller (`045e:0b13`), with sticks, triggers,
-rumble and the Share button. Includes `scuf`, a command-line tool to inspect and
-test it.
+rumble and the Share button. A headset plugged into the controller appears as a
+sound output. Includes `scuf`, a command-line tool to inspect and test it.
 
 ## Warning
 
@@ -38,6 +38,12 @@ If the Mac cannot boot, start in Recovery and delete
     scuf test
     scuf rumble [strong] [weak]
 
+## Headset
+
+Plug the headset into the controller, wait about 5 seconds, then select "SCUF
+Valor Headset" in System Settings > Sound > Output. `scuf details` shows the
+state of the headset: `ready` means that the sound output is available.
+
 ## Xbox button
 
 macOS may open Launchpad when the Xbox button is pressed. To turn that off for
@@ -49,6 +55,8 @@ all game controllers, then reconnect the controller:
 
 - The back paddles are remapped inside the controller and report as ordinary
   buttons.
+- The headset microphone is not supported.
+- Only headsets that accept 48 kHz stereo are supported.
 - Apple silicon is not supported.
 
 ## Credits

@@ -15,6 +15,15 @@ enum GipCommand : uint8_t {
     kGipAnnounce    = 0x02,
     kGipStatus      = 0x03,
     kGipIdentify    = 0x04,
+    kGipPower       = 0x05,
+    kGipAudio       = 0x08,
+    kGipSamples     = 0x60,
+};
+
+// First payload byte of kGipAudio
+enum GipAudioCommand : uint8_t {
+    kGipAudioFormat = 0x02,
+    kGipAudioVolume = 0x03,
 };
 
 // Low 4 bits of the options are the sender: 0 = controller, others = accessories
@@ -27,6 +36,11 @@ enum GipOption : uint8_t {
 };
 
 static const uint8_t kGipConnected = 0x80;  // in the first status byte
+static const uint8_t kGipStereo48k = 0x10;  // audio format: 48 kHz, 16-bit stereo
+
+// One millisecond of kGipStereo48k
+static const uint32_t kGipSamplesSize = 192;
+static const uint32_t kGipSamplesHeaderSize = 6;
 
 struct GipHeader {
     uint8_t command;
@@ -99,4 +113,15 @@ static inline const uint8_t *gipAudioFormats(const uint8_t *data, uint32_t size,
     }
     count = pairs;
     return data + start + 1;
+}
+
+// The length takes 2 bytes, padded to 3 because headers have an even size
+static inline void gipWriteSamplesHeader(uint8_t *packet, uint8_t receiver, uint8_t sequence)
+{
+    packet[0] = kGipSamples;
+    packet[1] = static_cast<uint8_t>(kGipInternal | receiver);
+    packet[2] = sequence;
+    packet[3] = (kGipSamplesSize & 0x7f) | 0x80;
+    packet[4] = (kGipSamplesSize >> 7) | 0x80;
+    packet[5] = 0x00;
 }
