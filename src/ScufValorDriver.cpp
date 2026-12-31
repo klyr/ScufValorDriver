@@ -37,6 +37,7 @@
 static const uint32_t kInputSize = 64;
 static const SInt32 kMaxReplies = 8;
 static const uint32_t kIdentityMax = 2048;
+static const uint32_t kTraceMax = 3072;
 static const uint32_t kMaxReadErrors = 5;
 static const uint32_t kGuideBit = 1u << 16;
 static const uint32_t kShareBit = 1u << 17;
@@ -203,6 +204,8 @@ private:
     uint32_t identitySize;                  // 0 when no transfer is in progress
     uint8_t identitySender;
     bool identified;                        // the accessory, not the controller
+    uint8_t trace[kTraceMax];               // temporary: packets other than input
+    uint32_t traceSize;
     bool closing;
     bool asleep;
     uint8_t outputSeq;
@@ -221,6 +224,7 @@ private:
     IOReturn queueRead();
     void handleReport(const uint8_t *data, uint32_t length);
     void publishIdentity(const uint8_t *payload);
+    void tracePacket(const uint8_t *data, uint32_t length);
     void handleGip(const uint8_t *data, uint32_t length);
     void requestIdentity(uint8_t sender);
     void publishDescription(uint8_t sender, const uint8_t *payload, uint32_t length);
@@ -539,6 +543,8 @@ void ScufValorDriver::publishIdentity(const uint8_t *payload)
 
 void ScufValorDriver::handleReport(const uint8_t *data, uint32_t length)
 {
+    tracePacket(data, length);
+
     if (length >= kHeaderSize &&
         ((data[1] & kGipSenderMask) != 0 || data[0] == kGipIdentify)) {
         handleGip(data, length);
@@ -619,6 +625,19 @@ ScufValorGamepad *ScufValorDriver::createGamepad()
         return nullptr;
     }
     return pad;
+}
+
+// Temporary: each entry is a length byte, then the packet. Stops when full.
+void ScufValorDriver::tracePacket(const uint8_t *data, uint32_t length)
+{
+    const bool isInput = length >= 2 && data[0] == 0x20 && (data[1] & kGipSenderMask) == 0;
+    if (length == 0 || length > kInputSize || isInput || length + 1 > kTraceMax - traceSize) {
+        return;
+    }
+    trace[traceSize++] = static_cast<uint8_t>(length);
+    memcpy(trace + traceSize, data, length);
+    traceSize += length;
+    setProperty("PacketTrace", trace, traceSize);
 }
 
 void ScufValorDriver::handleGip(const uint8_t *data, uint32_t length)
