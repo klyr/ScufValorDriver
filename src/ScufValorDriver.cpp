@@ -254,6 +254,7 @@ private:
     bool startAudio();
     void stopAudio();
     void stopTraffic();
+    void resetController();
     void sendAck(const GipHeader &header, uint32_t remaining);
     void reply(const uint8_t *data, uint32_t length);
     ScufValorGamepad *createGamepad();
@@ -973,6 +974,30 @@ void ScufValorDriver::stopTraffic()
     }
 }
 
+// The controller can stay silent after sleep until it is replugged. A reset does
+// the same. It ends this driver, so it runs on a thread that holds no lock.
+void ScufValorDriver::resetController()
+{
+    thread_t thread;
+    device->retain();
+    const kern_return_t result = kernel_thread_start([](void *parameter, wait_result_t) {
+        IOUSBHostDevice *target = static_cast<IOUSBHostDevice *>(parameter);
+        const IOReturn status = target->reset();
+        if (status != kIOReturnSuccess) {
+            LOG("could not reset after sleep: 0x%08x, replug the controller", status);
+        }
+        target->release();
+        thread_terminate(current_thread());
+    }, device, &thread);
+
+    if (result != KERN_SUCCESS) {
+        LOG("could not reset after sleep, replug the controller");
+        device->release();
+        return;
+    }
+    thread_deallocate(thread);
+}
+
 IOReturn ScufValorDriver::setPowerState(unsigned long ordinal, IOService *)
 {
     IOLockLock(lock);
@@ -984,16 +1009,11 @@ IOReturn ScufValorDriver::setPowerState(unsigned long ordinal, IOService *)
         asleep = true;
         stopTraffic();
         IOLockUnlock(outLock);
-        accessoryDescribed = false;     // set the headset up again after sleep
-        identitySize = 0;
-        removeProperty("HeadsetState");
         input = Input{};            // nothing stays held across sleep
         postReport();
     } else if (!closing && ordinal != 0 && asleep) {
-        asleep = false;
-        if (!wakeController()) {
-            LOG("could not restart after sleep, replug the controller");
-        }
+        // `asleep` stays set: the reset replaces this driver with a new one
+        resetController();
     }
     IOLockUnlock(lock);
     return kIOPMAckImplied;
