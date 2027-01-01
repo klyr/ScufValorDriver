@@ -207,7 +207,8 @@ private:
     IOUSBHostDevice *device;
     IOUSBHostInterface *interface;
     IOUSBHostInterface *audioInterface;     // null if the controller has none
-    uint8_t audioEndpoint;                  // 0 if there is none
+    uint8_t speakerEndpoint;                // 0 if there is none
+    uint8_t microphoneEndpoint;             // 0 if there is none
     IOWorkLoop *headsetLoop;                // every headset step runs on it
     IOTimerEventSource *headsetTimer;
     volatile UInt32 headsetStep;
@@ -450,9 +451,7 @@ void ScufValorDriver::findAudio()
         }
         const bool isInput = ep->bEndpointAddress & 0x80;
         publishEndpoint(isInput ? "AudioInput" : "AudioOutput", ep);
-        if (!isInput) {
-            audioEndpoint = ep->bEndpointAddress;
-        }
+        (isInput ? microphoneEndpoint : speakerEndpoint) = ep->bEndpointAddress;
     }
 
     headsetLoop = IOWorkLoop::workLoop();
@@ -861,35 +860,33 @@ bool ScufValorDriver::startAudio()
     if (audio) {
         return true;    // the headset can report its volume twice
     }
-    if (audioEndpoint == 0) {
-        return false;
-    }
-    IOUSBHostPipe *pipe = audioInterface->copyPipe(audioEndpoint);
-    if (!pipe) {
-        LOG("no audio pipe");
+    if (speakerEndpoint == 0) {
         return false;
     }
 
     audio = OSTypeAlloc(ScufValorAudio);
     if (!audio || !audio->init(nullptr) || !audio->attach(this)) {
         OSSafeReleaseNULL(audio);
-        pipe->release();
         return false;
     }
     if (!audio->start(this)) {
-        LOG("could not create the sound output");
+        LOG("could not create the sound device");
         audio->detach(this);
         OSSafeReleaseNULL(audio);
-        pipe->release();
         return false;
     }
 
-    const bool ok = audio->startStream(audioInterface, pipe, headset);
-    pipe->release();
-    if (!ok) {
+    if (!audio->addSpeakers(audioInterface, speakerEndpoint, headset)) {
         stopAudio();
+        return false;
     }
-    return ok;
+
+    // The headphones work without it
+    if (microphoneEndpoint == 0 || headsetFormats[0] != kGipMono24k ||
+        !audio->addMicrophone(audioInterface, microphoneEndpoint)) {
+        LOG("no microphone");
+    }
+    return true;
 }
 
 // On headsetLoop. Safe to call more than once.
@@ -898,7 +895,7 @@ void ScufValorDriver::stopAudio()
     if (!audio) {
         return;
     }
-    audio->stopStream();
+    audio->closeStreams();
     audio->terminate();
     OSSafeReleaseNULL(audio);
     audioInterface->selectAlternateSetting(kAudioOff);     // fails if unplugged

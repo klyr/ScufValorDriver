@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Julien Barbot <julien.barbot@gmail.com>
 //
-// The headset of the controller, as a macOS sound output (48 kHz stereo).
+// The headset of the controller, as a macOS sound output (48 kHz stereo) and
+// input (24 kHz mono).
 
 #pragma once
 
 #include <IOKit/audio/IOAudioDevice.h>
 #include <IOKit/usb/IOUSBHostInterface.h>
-#include <IOKit/usb/IOUSBHostPipe.h>
 
-class ScufValorAudioEngine;
+class ScufValorSpeakers;
+class ScufValorMicrophone;
 
 class ScufValorAudio : public IOAudioDevice {
     OSDeclareDefaultStructors(ScufValorAudio)
@@ -18,10 +19,12 @@ public:
     bool initHardware(IOService *provider) override;
     void free() override;
 
-    // Neither may be called from a USB completion
-    bool startStream(IOUSBHostInterface *interface, IOUSBHostPipe *pipe, uint8_t receiver);
-    void stopStream();
+    // Call these after start(), and never from a USB completion
+    bool addSpeakers(IOUSBHostInterface *interface, uint8_t endpoint, uint8_t headset);
+    bool addMicrophone(IOUSBHostInterface *interface, uint8_t endpoint);
+    void closeStreams();
 
 private:
-    ScufValorAudioEngine *engine;
+    ScufValorSpeakers *speakers;
+    ScufValorMicrophone *microphone;
 };

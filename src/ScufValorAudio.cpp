@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Julien Barbot <julien.barbot@gmail.com>
 //
-//   macOS mixer --> ring buffer --> USB transfers --> headset
-//      clipOutputSamples()     fill()
+//   app --> macOS mixer --> ring buffer --> USB transfers --> headphones
+//   app <-- macOS       <-- ring buffer <-- USB transfers <-- microphone
 //
-// The stream runs, with silence if need be, for as long as the headset is
-// there. macOS only starts and stops the copy from the ring buffer.
+// The headphones are fed, with silence if need be, for as long as the headset
+// is there. The microphone is only read while an app records.
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -13,25 +13,21 @@
 #include <IOKit/audio/IOAudioEngine.h>
 #include <IOKit/audio/IOAudioLevelControl.h>
 #include <IOKit/audio/IOAudioStream.h>
+#include <IOKit/usb/IOUSBHostPipe.h>
 
 #include "Gip.h"
 #include "ScufValorAudio.h"
 
 #define LOG(fmt, ...) IOLog("ScufValorDriver: audio: " fmt "\n", ##__VA_ARGS__)
 
-static const uint32_t kSampleRate = 48000;
-static const uint32_t kChannels = 2;
-static const uint32_t kFrameSize = kChannels * sizeof(int16_t);
-static const uint32_t kPacketFrames = kGipSamplesSize / kFrameSize;     // 1 ms
-static const uint32_t kPacketSize = kGipSamplesHeaderSize + kGipSamplesSize;
-
+// A packet holds 1 ms of sound
 static const uint32_t kTransferPackets = 8;                     // as in xone
-static const uint32_t kTransferFrames = kTransferPackets * kPacketFrames;
-static const uint32_t kTransferCount = 3;                       // 24 ms queued ahead
-static const uint32_t kRingFrames = kTransferFrames * 32;       // a whole number of transfers
-static const uint32_t kSafetyFrames = 2 * kPacketFrames;        // late completions
-static const uint64_t kStartDelay = 10;                         // USB frames, 1 ms each
-static const uint64_t kMinDelay = 2;
+static const uint32_t kTransferCount = 3;
+static const uint32_t kRingTransfers = 32;
+static const uint32_t kSafetyMs = 2;                            // late completions
+
+static const uint32_t kStartDelay = 10;                         // USB frames, 1 ms each
+static const uint32_t kMinDelay = 2;
 
 static const SInt32 kVolumeMax = 80;                            // steps of 0.5 dB
 static const SInt32 kVolumeInitial = 50;                        // -15 dB, to protect ears
@@ -50,14 +46,33 @@ static constexpr uint32_t gainFor(SInt32 level)
 static_assert(gainFor(0) == 0 && gainFor(kVolumeMax) == kUnity, "wrong volume limits");
 static_assert(gainFor(40) > 6520 && gainFor(40) < 6560, "40 steps must be -20 dB");
 
+struct StreamFormat {
+    const char *name;
+    IOAudioStreamDirection direction;
+    uint32_t packetFrames;      // also the sample rate in kHz
+    uint32_t channels;
+    uint32_t packetSize;        // on USB
+};
+
+static const StreamFormat kSpeakers = {
+    "SCUF Valor Headset", kIOAudioStreamDirectionOutput, 48, 2,
+    kGipSamplesHeaderSize + kGipSamplesSize
+};
+static const StreamFormat kMicrophone = {
+    "SCUF Valor Microphone", kIOAudioStreamDirectionInput, 24, 1, 64
+};
+
+// ---- What both directions share ---------------------------------------------
+
 struct Transfer {
     IOBufferMemoryDescriptor *buffer;
+    uint8_t *bytes;
     IOUSBHostIsochronousTransaction packets[kTransferPackets];
     IOUSBHostIsochronousTransactionCompletion completion;
 };
 
-class ScufValorAudioEngine : public IOAudioEngine {
-    OSDeclareDefaultStructors(ScufValorAudioEngine)
+class ScufValorStream : public IOAudioEngine {
+    OSDeclareAbstractStructors(ScufValorStream)
 
 public:
     bool initHardware(IOService *provider) override;
@@ -67,146 +82,164 @@ public:
     UInt32 getCurrentSampleFrame() override;
     IOReturn performFormatChange(IOAudioStream *stream, const IOAudioStreamFormat *format,
                                  const IOAudioSampleRate *rate) override;
-    IOReturn clipOutputSamples(const void *mixBuffer, void *sampleBuffer, UInt32 firstFrame,
-                               UInt32 frameCount, const IOAudioStreamFormat *format,
-                               IOAudioStream *stream) override;
 
-    bool startStream(IOUSBHostInterface *usbInterface, IOUSBHostPipe *usbPipe, uint8_t gipReceiver);
-    void stopStream();
+    IOReturn startTransfers();
+    void stopTransfers();
+    void close();
+
+protected:
+    const StreamFormat *format;
+    Transfer transfers[kTransferCount];
+    int16_t *samples;           // the ring buffer
+    uint32_t ringFrames;
+    uint32_t dropouts;          // since macOS started the stream
+
+    IOLock *lock;               // the two fields below
+    bool active;                // macOS is playing or recording
+    UInt32 position;            // next frame of the ring
+
+    bool open(const StreamFormat *streamFormat, IOUSBHostInterface *usbInterface, uint8_t endpoint);
+
+    // Moves the samples of one transfer. `time` is when it ended on USB.
+    virtual void process(Transfer *transfer, AbsoluteTime time) = 0;
 
 private:
+    IOLock *usbLock;            // never taken in a completion
     IOUSBHostInterface *interface;
     IOUSBHostPipe *pipe;
     IOBufferMemoryDescriptor *ring;
-    Transfer transfers[kTransferCount];
     uint64_t nextFrame;         // USB frame of the next transfer
-    uint8_t receiver;
-    uint8_t sequence;
-    volatile bool streaming;
+    volatile bool running;
 
-    IOLock *lock;               // the three fields below
-    bool playing;
-    bool firstLoop;
-    UInt32 position;            // next frame to copy from the ring
-    volatile uint32_t gain;     // kUnity is full volume
-
-    bool addStream();
-    bool addVolume();
-    void fill(Transfer *transfer, AbsoluteTime time);
-    bool prepare(Transfer *transfer);
-    bool submit(Transfer *transfer);
+    IOReturn submit(Transfer *transfer);
+    void stopTransfersLocked();
     static void transferDone(void *owner, void *parameter, IOReturn status,
                              IOUSBHostIsochronousTransaction *packets);
-    static IOReturn volumeChanged(OSObject *target, IOAudioControl *control, SInt32 oldValue,
-                                  SInt32 newValue);
 };
 
-OSDefineMetaClassAndStructors(ScufValorAudioEngine, IOAudioEngine)
+OSDefineMetaClassAndAbstractStructors(ScufValorStream, IOAudioEngine)
 
-bool ScufValorAudioEngine::initHardware(IOService *provider)
+// Allocates everything, so that nothing is allocated while playing
+bool ScufValorStream::open(const StreamFormat *streamFormat, IOUSBHostInterface *usbInterface,
+                           uint8_t endpoint)
+{
+    if (!init(nullptr)) {
+        return false;
+    }
+    format = streamFormat;
+    ringFrames = format->packetFrames * kTransferPackets * kRingTransfers;
+    const uint32_t ringSize = ringFrames * format->channels * sizeof(int16_t);
+
+    lock = IOLockAlloc();
+    usbLock = IOLockAlloc();
+    ring = IOBufferMemoryDescriptor::withCapacity(ringSize, kIODirectionInOut);
+    if (!lock || !usbLock || !ring) {
+        return false;
+    }
+    samples = static_cast<int16_t *>(ring->getBytesNoCopy());
+    bzero(samples, ringSize);
+
+    usbInterface->retain();
+    interface = usbInterface;
+    pipe = interface->copyPipe(endpoint);
+    if (!pipe) {
+        LOG("no pipe for endpoint 0x%02x", endpoint);
+        return false;
+    }
+
+    const bool isInput = format->direction == kIOAudioStreamDirectionInput;
+    for (Transfer &transfer : transfers) {
+        transfer.buffer = interface->createIOBuffer(isInput ? kIODirectionIn : kIODirectionOut,
+                                                    kTransferPackets * format->packetSize);
+        if (!transfer.buffer) {
+            return false;
+        }
+        transfer.bytes = static_cast<uint8_t *>(transfer.buffer->getBytesNoCopy());
+
+        for (uint32_t i = 0; i < kTransferPackets; i++) {
+            transfer.packets[i].requestCount = format->packetSize;
+            transfer.packets[i].offset = i * format->packetSize;
+        }
+        transfer.completion.owner = this;
+        transfer.completion.action = &ScufValorStream::transferDone;
+        transfer.completion.parameter = &transfer;
+    }
+    return true;
+}
+
+bool ScufValorStream::initHardware(IOService *provider)
 {
     if (!IOAudioEngine::initHardware(provider)) {
         return false;
     }
-    lock = IOLockAlloc();
-    ring = IOBufferMemoryDescriptor::withCapacity(kRingFrames * kFrameSize, kIODirectionOut);
-    if (!lock || !ring) {
-        return false;
-    }
-    bzero(ring->getBytesNoCopy(), kRingFrames * kFrameSize);
-
-    const IOAudioSampleRate rate = { kSampleRate, 0 };
-    setDescription("SCUF Valor Headset");
+    const IOAudioSampleRate rate = { format->packetFrames * 1000, 0 };
+    setDescription(format->name);
     setSampleRate(&rate);
-    setNumSampleFramesPerBuffer(kRingFrames);
-    setSampleOffset(kTransferFrames + kSafetyFrames);
-    setOutputSampleLatency(kTransferFrames * kTransferCount);
+    setNumSampleFramesPerBuffer(ringFrames);
+    setSampleOffset((kTransferPackets + kSafetyMs) * format->packetFrames);
 
-    return addStream() && addVolume();
-}
-
-bool ScufValorAudioEngine::addStream()
-{
-    const IOAudioSampleRate rate = { kSampleRate, 0 };
-    IOAudioStreamFormat format = {};
-    format.fNumChannels = kChannels;
-    format.fSampleFormat = kIOAudioStreamSampleFormatLinearPCM;
-    format.fNumericRepresentation = kIOAudioStreamNumericRepresentationSignedInt;
-    format.fBitDepth = 16;
-    format.fBitWidth = 16;
-    format.fAlignment = kIOAudioStreamAlignmentHighByte;
-    format.fByteOrder = kIOAudioStreamByteOrderLittleEndian;
-    format.fIsMixable = true;
+    IOAudioStreamFormat pcm = {};
+    pcm.fNumChannels = format->channels;
+    pcm.fSampleFormat = kIOAudioStreamSampleFormatLinearPCM;
+    pcm.fNumericRepresentation = kIOAudioStreamNumericRepresentationSignedInt;
+    pcm.fBitDepth = 16;
+    pcm.fBitWidth = 16;
+    pcm.fAlignment = kIOAudioStreamAlignmentHighByte;
+    pcm.fByteOrder = kIOAudioStreamByteOrderLittleEndian;
+    pcm.fIsMixable = true;
 
     IOAudioStream *stream = OSTypeAlloc(IOAudioStream);
     if (!stream) {
         return false;
     }
-    bool ok = stream->initWithAudioEngine(this, kIOAudioStreamDirectionOutput, 1);
+    bool ok = stream->initWithAudioEngine(this, format->direction, 1);
     if (ok) {
-        stream->setSampleBuffer(ring->getBytesNoCopy(), kRingFrames * kFrameSize);
-        stream->addAvailableFormat(&format, &rate, &rate);
-        ok = stream->setFormat(&format) == kIOReturnSuccess &&
+        stream->setSampleBuffer(samples, static_cast<UInt32>(ring->getLength()));
+        stream->addAvailableFormat(&pcm, &rate, &rate);
+        ok = stream->setFormat(&pcm) == kIOReturnSuccess &&
              addAudioStream(stream) == kIOReturnSuccess;
     }
     stream->release();
     return ok;
 }
 
-bool ScufValorAudioEngine::addVolume()
+void ScufValorStream::free()
 {
-    gain = gainFor(kVolumeInitial);
-    IOAudioLevelControl *control = IOAudioLevelControl::createVolumeControl(
-        kVolumeInitial, 0, kVolumeMax, kVolumeMinDb, 0, kIOAudioControlChannelIDAll,
-        kIOAudioControlChannelNameAll, 0, kIOAudioControlUsageOutput);
-    if (!control) {
-        return false;
-    }
-    control->setValueChangeHandler(&ScufValorAudioEngine::volumeChanged, this);
-    const bool ok = addDefaultAudioControl(control) == kIOReturnSuccess;
-    control->release();
-    return ok;
-}
-
-IOReturn ScufValorAudioEngine::volumeChanged(OSObject *target, IOAudioControl *, SInt32,
-                                             SInt32 newValue)
-{
-    static_cast<ScufValorAudioEngine *>(target)->gain = gainFor(newValue);
-    return kIOReturnSuccess;
-}
-
-void ScufValorAudioEngine::free()
-{
-    stopStream();
+    close();
     OSSafeReleaseNULL(ring);
     if (lock) {
         IOLockFree(lock);
         lock = nullptr;
     }
+    if (usbLock) {
+        IOLockFree(usbLock);
+        usbLock = nullptr;
+    }
     IOAudioEngine::free();
 }
 
-IOReturn ScufValorAudioEngine::performAudioEngineStart()
+IOReturn ScufValorStream::performAudioEngineStart()
 {
     IOLockLock(lock);
     position = 0;
-    firstLoop = true;
-    playing = true;
+    dropouts = 0;
+    active = true;
     takeTimeStamp(false);
     IOLockUnlock(lock);
     return kIOReturnSuccess;
 }
 
-IOReturn ScufValorAudioEngine::performAudioEngineStop()
+IOReturn ScufValorStream::performAudioEngineStop()
 {
     IOLockLock(lock);
-    playing = false;
+    active = false;
     IOLockUnlock(lock);
+    setProperty("Dropouts", dropouts, 32);
     return kIOReturnSuccess;
 }
 
-// macOS erases the ring up to here, so it must already be copied
-UInt32 ScufValorAudioEngine::getCurrentSampleFrame()
+// macOS erases what was played up to here, so it must already be copied
+UInt32 ScufValorStream::getCurrentSampleFrame()
 {
     IOLockLock(lock);
     const UInt32 result = position;
@@ -215,22 +248,192 @@ UInt32 ScufValorAudioEngine::getCurrentSampleFrame()
 }
 
 // There is only one format and one rate
-IOReturn ScufValorAudioEngine::performFormatChange(IOAudioStream *, const IOAudioStreamFormat *,
-                                                   const IOAudioSampleRate *)
+IOReturn ScufValorStream::performFormatChange(IOAudioStream *, const IOAudioStreamFormat *,
+                                              const IOAudioSampleRate *)
 {
     return kIOReturnSuccess;
 }
 
-IOReturn ScufValorAudioEngine::clipOutputSamples(const void *mixBuffer, void *sampleBuffer,
-                                                 UInt32 firstFrame, UInt32 frameCount,
-                                                 const IOAudioStreamFormat *, IOAudioStream *)
+IOReturn ScufValorStream::startTransfers()
 {
-    const float *in = static_cast<const float *>(mixBuffer) + firstFrame * kChannels;
-    int16_t *out = static_cast<int16_t *>(sampleBuffer) + firstFrame * kChannels;
+    IOReturn result = kIOReturnNotReady;    // the headset is gone
+
+    IOLockLock(usbLock);
+    if (pipe) {
+        nextFrame = interface->getFrameNumber() + kStartDelay;
+        running = true;
+        for (Transfer &transfer : transfers) {
+            result = submit(&transfer);
+            if (result != kIOReturnSuccess) {
+                stopTransfersLocked();
+                break;
+            }
+        }
+    }
+    IOLockUnlock(usbLock);
+    return result;
+}
+
+void ScufValorStream::stopTransfers()
+{
+    IOLockLock(usbLock);
+    stopTransfersLocked();
+    IOLockUnlock(usbLock);
+}
+
+void ScufValorStream::stopTransfersLocked()
+{
+    running = false;
+    if (!pipe) {
+        return;
+    }
+    const IOReturn result = pipe->abort(IOUSBHostIOSource::kAbortSynchronous);
+    if (result != kIOReturnSuccess) {
+        LOG("abort: 0x%08x", result);
+    }
+}
+
+// Safe to call more than once. macOS can still start the stream afterwards, and
+// then gets an error.
+void ScufValorStream::close()
+{
+    if (!usbLock) {
+        return;
+    }
+    IOLockLock(usbLock);
+    stopTransfersLocked();
+    OSSafeReleaseNULL(pipe);
+    OSSafeReleaseNULL(interface);
+    for (Transfer &transfer : transfers) {
+        OSSafeReleaseNULL(transfer.buffer);
+    }
+    IOLockUnlock(usbLock);
+}
+
+IOReturn ScufValorStream::submit(Transfer *transfer)
+{
+    // After a delay, skip the frames that are already gone
+    const uint64_t now = interface->getFrameNumber();
+    if (nextFrame < now + kMinDelay) {
+        nextFrame = now + kStartDelay;
+        dropouts++;
+    }
+
+    const IOReturn result = pipe->io(transfer->buffer, transfer->packets, kTransferPackets,
+                                     nextFrame, kIsochronousTransferOptionsNone,
+                                     &transfer->completion);
+    if (result != kIOReturnSuccess) {
+        LOG("could not queue a transfer: 0x%08x", result);
+        return result;
+    }
+    nextFrame += kTransferPackets;
+    return kIOReturnSuccess;
+}
+
+void ScufValorStream::transferDone(void *owner, void *parameter, IOReturn status,
+                                   IOUSBHostIsochronousTransaction *packets)
+{
+    ScufValorStream *self = static_cast<ScufValorStream *>(owner);
+    if (!self->running || status == kIOReturnAborted) {
+        return;
+    }
+    Transfer *transfer = static_cast<Transfer *>(parameter);
+    AbsoluteTime time = packets[kTransferPackets - 1].timeStamp;
+    if (time == 0) {
+        clock_get_uptime(&time);
+    }
+    self->process(transfer, time);
+    self->submit(transfer);
+}
+
+// ---- Headphones -------------------------------------------------------------
+
+class ScufValorSpeakers : public ScufValorStream {
+    OSDeclareDefaultStructors(ScufValorSpeakers)
+
+public:
+    bool open(IOUSBHostInterface *usbInterface, uint8_t endpoint, uint8_t headset);
+    bool initHardware(IOService *provider) override;
+    IOReturn performAudioEngineStart() override;
+    IOReturn clipOutputSamples(const void *mixBuffer, void *sampleBuffer, UInt32 firstFrame,
+                               UInt32 frameCount, const IOAudioStreamFormat *pcm,
+                               IOAudioStream *stream) override;
+
+protected:
+    void process(Transfer *transfer, AbsoluteTime time) override;
+
+private:
+    uint8_t sequence;
+    bool firstLoop;
+    volatile uint32_t gain;     // kUnity is full volume
+
+    static IOReturn volumeChanged(OSObject *target, IOAudioControl *control, SInt32 oldValue,
+                                  SInt32 newValue);
+};
+
+OSDefineMetaClassAndStructors(ScufValorSpeakers, ScufValorStream)
+
+bool ScufValorSpeakers::open(IOUSBHostInterface *usbInterface, uint8_t endpoint, uint8_t headset)
+{
+    if (!ScufValorStream::open(&kSpeakers, usbInterface, endpoint)) {
+        return false;
+    }
+    for (Transfer &transfer : transfers) {
+        bzero(transfer.bytes, kTransferPackets * kSpeakers.packetSize);
+        for (uint32_t i = 0; i < kTransferPackets; i++) {
+            sequence++;
+            gipWriteSamplesHeader(transfer.bytes + i * kSpeakers.packetSize, headset, sequence);
+        }
+    }
+    return true;
+}
+
+bool ScufValorSpeakers::initHardware(IOService *provider)
+{
+    if (!ScufValorStream::initHardware(provider)) {
+        return false;
+    }
+    const uint32_t queuedMs = kTransferPackets * kTransferCount;
+    setOutputSampleLatency(queuedMs * kSpeakers.packetFrames);
+    setProperty("DelayMs", kTransferPackets + kSafetyMs + queuedMs, 32);
+
+    gain = gainFor(kVolumeInitial);
+    IOAudioLevelControl *control = IOAudioLevelControl::createVolumeControl(
+        kVolumeInitial, 0, kVolumeMax, kVolumeMinDb, 0, kIOAudioControlChannelIDAll,
+        kIOAudioControlChannelNameAll, 0, kIOAudioControlUsageOutput);
+    if (!control) {
+        return false;
+    }
+    control->setValueChangeHandler(&ScufValorSpeakers::volumeChanged, this);
+    const bool ok = addDefaultAudioControl(control) == kIOReturnSuccess;
+    control->release();
+    return ok;
+}
+
+IOReturn ScufValorSpeakers::volumeChanged(OSObject *target, IOAudioControl *, SInt32, SInt32 newValue)
+{
+    static_cast<ScufValorSpeakers *>(target)->gain = gainFor(newValue);
+    return kIOReturnSuccess;
+}
+
+IOReturn ScufValorSpeakers::performAudioEngineStart()
+{
+    IOLockLock(lock);
+    firstLoop = true;
+    IOLockUnlock(lock);
+    return ScufValorStream::performAudioEngineStart();
+}
+
+IOReturn ScufValorSpeakers::clipOutputSamples(const void *mixBuffer, void *sampleBuffer,
+                                              UInt32 firstFrame, UInt32 frameCount,
+                                              const IOAudioStreamFormat *, IOAudioStream *)
+{
+    const float *in = static_cast<const float *>(mixBuffer) + firstFrame * kSpeakers.channels;
+    int16_t *out = static_cast<int16_t *>(sampleBuffer) + firstFrame * kSpeakers.channels;
 
     const float scale = static_cast<float>(gain) * (32767.0f / kUnity);
 
-    for (UInt32 i = 0; i < frameCount * kChannels; i++) {
+    for (UInt32 i = 0; i < frameCount * kSpeakers.channels; i++) {
         float sample = in[i] * scale;
         if (sample > 32767.0f) {
             sample = 32767.0f;
@@ -242,141 +445,129 @@ IOReturn ScufValorAudioEngine::clipOutputSamples(const void *mixBuffer, void *sa
     return kIOReturnSuccess;
 }
 
-// ---- USB stream -------------------------------------------------------------
-
-bool ScufValorAudioEngine::startStream(IOUSBHostInterface *usbInterface, IOUSBHostPipe *usbPipe,
-                                       uint8_t gipReceiver)
+// The end of the previous transfer is the playback position that macOS sees.
+// The transfers still queued are the declared latency.
+void ScufValorSpeakers::process(Transfer *transfer, AbsoluteTime time)
 {
-    usbInterface->retain();
-    usbPipe->retain();
-    interface = usbInterface;
-    pipe = usbPipe;
-    receiver = gipReceiver;
-
-    for (Transfer &transfer : transfers) {
-        if (!prepare(&transfer)) {
-            stopStream();
-            return false;
-        }
-    }
-
-    nextFrame = interface->getFrameNumber() + kStartDelay;
-    streaming = true;
-    for (Transfer &transfer : transfers) {
-        fill(&transfer, 0);
-        if (!submit(&transfer)) {
-            stopStream();
-            return false;
-        }
-    }
-    return true;
-}
-
-// Everything that stays the same from one use of the transfer to the next
-bool ScufValorAudioEngine::prepare(Transfer *transfer)
-{
-    transfer->buffer = interface->createIOBuffer(kIODirectionOut, kTransferPackets * kPacketSize);
-    if (!transfer->buffer) {
-        return false;
-    }
-    uint8_t *bytes = static_cast<uint8_t *>(transfer->buffer->getBytesNoCopy());
-
-    for (uint32_t i = 0; i < kTransferPackets; i++) {
-        gipWriteSamplesHeader(bytes + i * kPacketSize, receiver, 0);
-        transfer->packets[i] = {};
-        transfer->packets[i].requestCount = kPacketSize;
-        transfer->packets[i].offset = i * kPacketSize;
-    }
-    transfer->completion.owner = this;
-    transfer->completion.action = &ScufValorAudioEngine::transferDone;
-    transfer->completion.parameter = transfer;
-    return true;
-}
-
-// Safe to call more than once
-void ScufValorAudioEngine::stopStream()
-{
-    streaming = false;
-    if (pipe) {
-        const IOReturn result = pipe->abort(IOUSBHostIOSource::kAbortSynchronous);
-        if (result != kIOReturnSuccess) {
-            LOG("abort: 0x%08x", result);
-        }
-    }
-    OSSafeReleaseNULL(pipe);
-    OSSafeReleaseNULL(interface);
-    for (Transfer &transfer : transfers) {
-        OSSafeReleaseNULL(transfer.buffer);
-    }
-}
-
-// `time` is when the previous transfer ended: the moment macOS sees as the
-// playback position. The transfers still queued are the declared latency.
-void ScufValorAudioEngine::fill(Transfer *transfer, AbsoluteTime time)
-{
-    uint8_t *packet = static_cast<uint8_t *>(transfer->buffer->getBytesNoCopy());
-    const uint8_t *samples = static_cast<const uint8_t *>(ring->getBytesNoCopy());
+    uint8_t *packet = transfer->bytes;
 
     IOLockLock(lock);
-    if (playing && position == 0) {
+    if (active && position == 0) {
         if (!firstLoop) {
             takeTimeStamp(true, &time);
         }
         firstLoop = false;
     }
 
-    for (uint32_t i = 0; i < kTransferPackets; i++, packet += kPacketSize) {
+    for (uint32_t i = 0; i < kTransferPackets; i++, packet += kSpeakers.packetSize) {
         if (++sequence == 0) {
             sequence = 1;
         }
         packet[kGipSequenceOffset] = sequence;
 
-        if (playing) {
-            memcpy(packet + kGipSamplesHeaderSize, samples + position * kFrameSize, kGipSamplesSize);
-            position += kPacketFrames;
+        if (active) {
+            memcpy(packet + kGipSamplesHeaderSize, samples + position * kSpeakers.channels,
+                   kGipSamplesSize);
+            position += kSpeakers.packetFrames;
         } else {
             bzero(packet + kGipSamplesHeaderSize, kGipSamplesSize);
         }
     }
-    if (position >= kRingFrames) {
+    if (position >= ringFrames) {
         position = 0;
     }
     IOLockUnlock(lock);
 }
 
-bool ScufValorAudioEngine::submit(Transfer *transfer)
-{
-    // After a delay, skip the frames that are already gone
-    const uint64_t now = interface->getFrameNumber();
-    if (nextFrame < now + kMinDelay) {
-        nextFrame = now + kStartDelay;
-    }
+// ---- Microphone -------------------------------------------------------------
 
-    const IOReturn result = pipe->io(transfer->buffer, transfer->packets, kTransferPackets,
-                                     nextFrame, kIsochronousTransferOptionsNone,
-                                     &transfer->completion);
-    if (result != kIOReturnSuccess) {
-        LOG("could not queue a transfer: 0x%08x", result);
-        return false;
-    }
-    nextFrame += kTransferPackets;
-    return true;
+class ScufValorMicrophone : public ScufValorStream {
+    OSDeclareDefaultStructors(ScufValorMicrophone)
+
+public:
+    bool open(IOUSBHostInterface *usbInterface, uint8_t endpoint);
+    bool initHardware(IOService *provider) override;
+    IOReturn performAudioEngineStart() override;
+    IOReturn performAudioEngineStop() override;
+    IOReturn convertInputSamples(const void *sampleBuffer, void *destination, UInt32 firstFrame,
+                                 UInt32 frameCount, const IOAudioStreamFormat *pcm,
+                                 IOAudioStream *stream) override;
+
+protected:
+    void process(Transfer *transfer, AbsoluteTime time) override;
+};
+
+OSDefineMetaClassAndStructors(ScufValorMicrophone, ScufValorStream)
+
+bool ScufValorMicrophone::open(IOUSBHostInterface *usbInterface, uint8_t endpoint)
+{
+    return ScufValorStream::open(&kMicrophone, usbInterface, endpoint);
 }
 
-void ScufValorAudioEngine::transferDone(void *owner, void *parameter, IOReturn status,
-                                        IOUSBHostIsochronousTransaction *packets)
+bool ScufValorMicrophone::initHardware(IOService *provider)
 {
-    ScufValorAudioEngine *self = static_cast<ScufValorAudioEngine *>(owner);
-    if (!self->streaming || status == kIOReturnAborted) {
-        return;
+    setProperty("DelayMs", kTransferPackets + kSafetyMs, 32);
+    return ScufValorStream::initHardware(provider);
+}
+
+IOReturn ScufValorMicrophone::performAudioEngineStart()
+{
+    const IOReturn result = startTransfers();
+    if (result != kIOReturnSuccess) {
+        return result;
     }
-    Transfer *transfer = static_cast<Transfer *>(parameter);
-    AbsoluteTime time = packets[kTransferPackets - 1].timeStamp;
-    if (time == 0) {
-        clock_get_uptime(&time);
+    IOSleep(kStartDelay);   // macOS must count from the first packet
+    return ScufValorStream::performAudioEngineStart();
+}
+
+IOReturn ScufValorMicrophone::performAudioEngineStop()
+{
+    stopTransfers();
+    return ScufValorStream::performAudioEngineStop();
+}
+
+IOReturn ScufValorMicrophone::convertInputSamples(const void *sampleBuffer, void *destination,
+                                                  UInt32 firstFrame, UInt32 frameCount,
+                                                  const IOAudioStreamFormat *, IOAudioStream *)
+{
+    const int16_t *in = static_cast<const int16_t *>(sampleBuffer) + firstFrame;
+    float *out = static_cast<float *>(destination);
+
+    for (UInt32 i = 0; i < frameCount; i++) {
+        out[i] = static_cast<float>(in[i]) * (1.0f / 32768.0f);
     }
-    self->fill(transfer, time);
-    self->submit(transfer);
+    return kIOReturnSuccess;
+}
+
+// Every packet fills 1 ms of the ring. Silence replaces what did not arrive, so
+// that a muted microphone does not stall the app that records.
+void ScufValorMicrophone::process(Transfer *transfer, AbsoluteTime time)
+{
+    const uint32_t wanted = kMicrophone.packetFrames * sizeof(int16_t);
+    const uint8_t *packet = transfer->bytes;
+
+    IOLockLock(lock);
+    for (uint32_t i = 0; i < kTransferPackets; i++, packet += kMicrophone.packetSize) {
+        uint8_t *out = reinterpret_cast<uint8_t *>(samples + position);
+        uint32_t length;
+        const uint8_t *in = gipReadSamples(packet, transfer->packets[i].completeCount, length);
+
+        if (length < wanted) {
+            bzero(out + length, wanted - length);
+            dropouts++;
+        } else {
+            length = wanted;
+        }
+        if (in) {
+            memcpy(out, in, length);
+        }
+        position += kMicrophone.packetFrames;
+    }
+    if (position >= ringFrames) {
+        position = 0;
+        takeTimeStamp(true, &time);
+    }
+    IOLockUnlock(lock);
 }
 
 // ---- Device -----------------------------------------------------------------
@@ -393,23 +584,37 @@ bool ScufValorAudio::initHardware(IOService *provider)
     setDeviceShortName("SCUF Valor");
     setManufacturerName("SCUF Gaming");
     setDeviceTransportType(kIOAudioDeviceTransportTypeUSB);
-
-    engine = OSTypeAlloc(ScufValorAudioEngine);
-    return engine && engine->init(nullptr) && activateAudioEngine(engine) == kIOReturnSuccess;
+    return true;
 }
 
 void ScufValorAudio::free()
 {
-    OSSafeReleaseNULL(engine);
+    OSSafeReleaseNULL(speakers);
+    OSSafeReleaseNULL(microphone);
     IOAudioDevice::free();
 }
 
-bool ScufValorAudio::startStream(IOUSBHostInterface *interface, IOUSBHostPipe *pipe, uint8_t receiver)
+bool ScufValorAudio::addSpeakers(IOUSBHostInterface *interface, uint8_t endpoint, uint8_t headset)
 {
-    return engine->startStream(interface, pipe, receiver);
+    speakers = OSTypeAlloc(ScufValorSpeakers);
+    return speakers && speakers->open(interface, endpoint, headset) &&
+           activateAudioEngine(speakers) == kIOReturnSuccess &&
+           speakers->startTransfers() == kIOReturnSuccess;
 }
 
-void ScufValorAudio::stopStream()
+bool ScufValorAudio::addMicrophone(IOUSBHostInterface *interface, uint8_t endpoint)
 {
-    engine->stopStream();
+    microphone = OSTypeAlloc(ScufValorMicrophone);
+    return microphone && microphone->open(interface, endpoint) &&
+           activateAudioEngine(microphone) == kIOReturnSuccess;
+}
+
+void ScufValorAudio::closeStreams()
+{
+    if (speakers) {
+        speakers->close();
+    }
+    if (microphone) {
+        microphone->close();
+    }
 }
