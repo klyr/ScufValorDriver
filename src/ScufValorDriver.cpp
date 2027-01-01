@@ -41,6 +41,7 @@ static const uint32_t kInputSize = 64;
 static const SInt32 kMaxReplies = 8;
 static const uint32_t kIdentityMax = 2048;
 static const uint32_t kMaxReadErrors = 5;
+static const uint32_t kRumbleSize = 13;
 static const uint32_t kRumbleStopMs = 10;    // two polls of the output endpoint
 static const uint32_t kGuideBit = 1u << 16;
 static const uint32_t kShareBit = 1u << 17;
@@ -229,9 +230,13 @@ private:
     bool accessoryDescribed;
     bool closing;
     bool asleep;
-    uint8_t outputSeq;
+    IOBufferMemoryDescriptor *rumbleBuffer;
+    volatile UInt32 rumbleBusy;     // 1 while the controller has not taken rumbleBuffer
+    volatile UInt32 rumbleWanted;   // strong motor, then weak motor in the next byte
+    UInt32 rumbleSent;
+    uint8_t rumbleSeq;
     IOLock *lock;               // sleep/wake and teardown
-    IOLock *outLock;            // rumble against sleep and teardown
+    IOLock *rumbleLock;         // rumble against sleep and teardown
 
     bool setUp();
     void shutDown();
@@ -239,9 +244,7 @@ private:
     bool findPipes();
     void findAudio();
     void publishEndpoint(const char *name, const StandardUSB::EndpointDescriptor *ep);
-    bool wakeController();
-    IOReturn send(const uint8_t *data, uint32_t length);
-    void writeRumbleLocked(uint8_t strong, uint8_t weak);
+    void sendRumble();
     IOReturn queueRead();
     void handleReport(const uint8_t *data, uint32_t length);
     void publishIdentity(const uint8_t *payload);
@@ -262,6 +265,7 @@ private:
     void postReport();
     static void readDone(void *owner, void *parameter, IOReturn status, uint32_t bytes);
     static void replyDone(void *owner, void *parameter, IOReturn status, uint32_t bytes);
+    static void rumbleDone(void *owner, void *parameter, IOReturn status, uint32_t bytes);
 };
 
 OSDefineMetaClassAndStructors(ScufValorDriver, IOService)
@@ -326,9 +330,9 @@ bool ScufValorDriver::start(IOService *provider)
         return false;
     }
     lock = IOLockAlloc();
-    outLock = IOLockAlloc();
+    rumbleLock = IOLockAlloc();
     device = OSDynamicCast(IOUSBHostDevice, provider);
-    if (!lock || !outLock || !device || !setUp()) {
+    if (!lock || !rumbleLock || !device || !setUp()) {
         shutDown();
         IOService::stop(provider);
         return false;
@@ -357,15 +361,25 @@ bool ScufValorDriver::setUp()
 
     inBuffer = IOBufferMemoryDescriptor::withCapacity(kInputSize, kIODirectionIn);
     reportBuffer = IOBufferMemoryDescriptor::withCapacity(sizeof(XboxReport), kIODirectionInOut);
+    rumbleBuffer = interface->createIOBuffer(kIODirectionOut, kRumbleSize);
+    if (!inBuffer || !reportBuffer || !rumbleBuffer) {
+        return false;
+    }
     gamepad = createGamepad();
-    if (!inBuffer || !reportBuffer || !gamepad) {
+    if (!gamepad) {
         return false;
     }
     inCompletion.owner = this;
     inCompletion.action = &ScufValorDriver::readDone;
     inCompletion.parameter = nullptr;
 
-    return wakeController();
+    if (queueRead() != kIOReturnSuccess) {
+        return false;
+    }
+    reply(kPowerOn, sizeof(kPowerOn));
+    reply(kLedOn, sizeof(kLedOn));
+    reply(kAuthDone, sizeof(kAuthDone));
+    return true;
 }
 
 IOUSBHostInterface *ScufValorDriver::copyInterface(uint8_t number)
@@ -481,67 +495,51 @@ bool ScufValorDriver::findPipes()
     return inPipe && outPipe;
 }
 
-bool ScufValorDriver::wakeController()
-{
-    IOLockLock(outLock);
-    readErrors = 0;
-    outputSeq = 0;
-    const bool ok = queueRead() == kIOReturnSuccess;
-    if (ok) {
-        // Not send(): start() would hang, and the boot with it, if the
-        // controller did not accept a packet
-        reply(kPowerOn, sizeof(kPowerOn));
-        reply(kLedOn, sizeof(kLedOn));
-        reply(kAuthDone, sizeof(kAuthDone));
-    }
-    IOLockUnlock(outLock);
-    return ok;
-}
-
-// Synchronous: never call from a completion
-IOReturn ScufValorDriver::send(const uint8_t *data, uint32_t length)
-{
-    IOBufferMemoryDescriptor *buffer =
-        IOBufferMemoryDescriptor::withBytes(data, length, kIODirectionOut);
-    if (!buffer) {
-        return kIOReturnNoMemory;
-    }
-    uint32_t sent = 0;
-    IOReturn result = outPipe->io(buffer, length, sent, 0);
-    buffer->release();
-    return result;
-}
-
-// Caller holds outLock. GIP rumble packet: 0-100 magnitudes for the left
-// (strong) and right (weak) motors.
-void ScufValorDriver::writeRumbleLocked(uint8_t strong, uint8_t weak)
-{
-    if (!outPipe) {
-        return;
-    }
-    if (++outputSeq == 0) {
-        outputSeq = 1;
-    }
-    const uint8_t packet[] = {
-        0x09, 0x00, outputSeq, 0x09, 0x00, 0x0F, 0x00, 0x00,
-        strong, weak, 0xFF, 0x00, 0xEB
-    };
-    if (closing || asleep) {
-        reply(packet, sizeof(packet));      // a silent controller must not block sleep
-        return;
-    }
-    send(packet, sizeof(packet));
-}
-
 void ScufValorDriver::setRumble(uint8_t strong, uint8_t weak)
 {
     const uint8_t s = static_cast<uint8_t>((static_cast<uint32_t>(strong) * 100u + 127u) / 255u);
     const uint8_t w = static_cast<uint8_t>((static_cast<uint32_t>(weak) * 100u + 127u) / 255u);
-    IOLockLock(outLock);
+    IOLockLock(rumbleLock);
     if (!closing && !asleep) {
-        writeRumbleLocked(s, w);
+        rumbleWanted = s | (static_cast<UInt32>(w) << 8);
+        sendRumble();
     }
-    IOLockUnlock(outLock);
+    IOLockUnlock(rumbleLock);
+}
+
+// Never waits. If the controller is slow, rumbleDone() sends the latest value.
+void ScufValorDriver::sendRumble()
+{
+    if (!OSCompareAndSwap(0, 1, &rumbleBusy)) {
+        return;
+    }
+    const UInt32 wanted = rumbleWanted;
+    rumbleSent = wanted;
+    if (++rumbleSeq == 0) {
+        rumbleSeq = 1;
+    }
+    // GIP rumble packet: 0-100 magnitudes for the left (strong) and right (weak) motors
+    const uint8_t packet[kRumbleSize] = {
+        0x09, 0x00, rumbleSeq, 0x09, 0x00, 0x0F, 0x00, 0x00,
+        static_cast<uint8_t>(wanted), static_cast<uint8_t>(wanted >> 8), 0xFF, 0x00, 0xEB
+    };
+    memcpy(rumbleBuffer->getBytesNoCopy(), packet, sizeof(packet));
+
+    IOUSBHostCompletion completion = {};
+    completion.owner = this;
+    completion.action = &ScufValorDriver::rumbleDone;
+    if (outPipe->io(rumbleBuffer, sizeof(packet), &completion, 0) != kIOReturnSuccess) {
+        OSCompareAndSwap(1, 0, &rumbleBusy);
+    }
+}
+
+void ScufValorDriver::rumbleDone(void *owner, void *, IOReturn status, uint32_t)
+{
+    ScufValorDriver *self = static_cast<ScufValorDriver *>(owner);
+    OSCompareAndSwap(1, 0, &self->rumbleBusy);
+    if (status != kIOReturnAborted && self->rumbleWanted != self->rumbleSent) {
+        self->sendRumble();
+    }
 }
 
 IOReturn ScufValorDriver::queueRead()
@@ -919,8 +917,8 @@ void ScufValorDriver::sendAck(const GipHeader &header, uint32_t remaining)
     reply(ack, sizeof(ack));
 }
 
-// Asynchronous, for use where blocking is not allowed. The limit bounds memory
-// use if the controller stops accepting data.
+// Never waits, or a silent controller would block the boot. The limit bounds
+// memory use if the controller stops accepting data.
 void ScufValorDriver::reply(const uint8_t *data, uint32_t length)
 {
     if (pendingReplies >= kMaxReplies) {
@@ -964,18 +962,12 @@ static void abortPipe(IOUSBHostPipe *pipe)
 // reads trigger headset steps, and those use the other pipes.
 void ScufValorDriver::stopTraffic()
 {
-    if (!outLock) {
-        return;
+    if (outPipe && rumbleBuffer) {
+        IOLockLock(rumbleLock);
+        rumbleWanted = 0;
+        sendRumble();
+        IOLockUnlock(rumbleLock);
     }
-    while (!IOLockTryLock(outLock)) {       // a rumble still waits for the controller
-        if (outPipe) {
-            abortPipe(outPipe);
-        }
-        IOSleep(1);
-    }
-    writeRumbleLocked(0, 0);
-    IOLockUnlock(outLock);
-
     if (inPipe) {
         abortPipe(inPipe);
     }
@@ -1053,6 +1045,7 @@ void ScufValorDriver::shutDown()
     }
     OSSafeReleaseNULL(inBuffer);
     OSSafeReleaseNULL(reportBuffer);
+    OSSafeReleaseNULL(rumbleBuffer);
     if (audioInterface) {
         audioInterface->close(this);
         OSSafeReleaseNULL(audioInterface);
@@ -1087,9 +1080,9 @@ void ScufValorDriver::free()
         IOLockFree(lock);
         lock = nullptr;
     }
-    if (outLock) {
-        IOLockFree(outLock);
-        outLock = nullptr;
+    if (rumbleLock) {
+        IOLockFree(rumbleLock);
+        rumbleLock = nullptr;
     }
     IOService::free();
 }
