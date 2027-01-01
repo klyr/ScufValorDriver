@@ -41,6 +41,7 @@ static const uint32_t kInputSize = 64;
 static const SInt32 kMaxReplies = 8;
 static const uint32_t kIdentityMax = 2048;
 static const uint32_t kMaxReadErrors = 5;
+static const uint32_t kRumbleStopMs = 10;    // two polls of the output endpoint
 static const uint32_t kGuideBit = 1u << 16;
 static const uint32_t kShareBit = 1u << 17;
 static const uint32_t kShareFromEnd = 18;
@@ -240,7 +241,7 @@ private:
     void publishEndpoint(const char *name, const StandardUSB::EndpointDescriptor *ep);
     bool wakeController();
     IOReturn send(const uint8_t *data, uint32_t length);
-    IOReturn writeRumbleLocked(uint8_t strong, uint8_t weak);
+    void writeRumbleLocked(uint8_t strong, uint8_t weak);
     IOReturn queueRead();
     void handleReport(const uint8_t *data, uint32_t length);
     void publishIdentity(const uint8_t *payload);
@@ -513,10 +514,10 @@ IOReturn ScufValorDriver::send(const uint8_t *data, uint32_t length)
 
 // Caller holds outLock. GIP rumble packet: 0-100 magnitudes for the left
 // (strong) and right (weak) motors.
-IOReturn ScufValorDriver::writeRumbleLocked(uint8_t strong, uint8_t weak)
+void ScufValorDriver::writeRumbleLocked(uint8_t strong, uint8_t weak)
 {
     if (!outPipe) {
-        return kIOReturnNotAttached;
+        return;
     }
     if (++outputSeq == 0) {
         outputSeq = 1;
@@ -525,7 +526,11 @@ IOReturn ScufValorDriver::writeRumbleLocked(uint8_t strong, uint8_t weak)
         0x09, 0x00, outputSeq, 0x09, 0x00, 0x0F, 0x00, 0x00,
         strong, weak, 0xFF, 0x00, 0xEB
     };
-    return send(packet, sizeof(packet));
+    if (closing || asleep) {
+        reply(packet, sizeof(packet));      // a silent controller must not block sleep
+        return;
+    }
+    send(packet, sizeof(packet));
 }
 
 void ScufValorDriver::setRumble(uint8_t strong, uint8_t weak)
@@ -955,9 +960,22 @@ static void abortPipe(IOUSBHostPipe *pipe)
     }
 }
 
-// The order matters: reads trigger headset steps, and those use the other pipes
+// Set `closing` or `asleep` first, so that nothing new starts. The order matters:
+// reads trigger headset steps, and those use the other pipes.
 void ScufValorDriver::stopTraffic()
 {
+    if (!outLock) {
+        return;
+    }
+    while (!IOLockTryLock(outLock)) {       // a rumble still waits for the controller
+        if (outPipe) {
+            abortPipe(outPipe);
+        }
+        IOSleep(1);
+    }
+    writeRumbleLocked(0, 0);
+    IOLockUnlock(outLock);
+
     if (inPipe) {
         abortPipe(inPipe);
     }
@@ -971,6 +989,7 @@ void ScufValorDriver::stopTraffic()
         }, this);
     }
     if (outPipe) {
+        IOSleep(kRumbleStopMs);
         abortPipe(outPipe);
     }
 }
@@ -1003,13 +1022,8 @@ IOReturn ScufValorDriver::setPowerState(unsigned long ordinal, IOService *)
 {
     IOLockLock(lock);
     if (!closing && ordinal == 0 && !asleep) {
-        IOLockLock(outLock);
-        if (outPipe) {
-            writeRumbleLocked(0, 0);
-        }
         asleep = true;
         stopTraffic();
-        IOLockUnlock(outLock);
         input = Input{};            // nothing stays held across sleep
         postReport();
     } else if (!closing && ordinal != 0 && asleep) {
@@ -1025,10 +1039,6 @@ void ScufValorDriver::shutDown()
 {
     if (lock) IOLockLock(lock);
     closing = true;
-    if (outLock) IOLockLock(outLock);
-    if (outPipe && !asleep) {
-        writeRumbleLocked(0, 0);
-    }
     stopTraffic();
     if (headsetLoop) {
         headsetLoop->removeEventSource(headsetTimer);
@@ -1037,7 +1047,6 @@ void ScufValorDriver::shutDown()
     }
     OSSafeReleaseNULL(inPipe);
     OSSafeReleaseNULL(outPipe);
-    if (outLock) IOLockUnlock(outLock);
     if (gamepad) {
         gamepad->terminate();
         OSSafeReleaseNULL(gamepad);
