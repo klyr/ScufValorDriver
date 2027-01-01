@@ -730,7 +730,6 @@ void ScufValorDriver::requestIdentity(uint8_t sender)
 void ScufValorDriver::addHeadset(uint8_t sender, const uint8_t *payload, uint32_t length)
 {
     accessoryDescribed = true;
-    setProperty("AccessoryDescription", const_cast<uint8_t *>(payload), length);
 
     uint8_t count = 0;
     const uint8_t *formats = gipAudioFormats(payload, length, count);
@@ -757,7 +756,6 @@ void ScufValorDriver::forgetHeadset()
 {
     accessoryDescribed = false;
     identitySize = 0;
-    removeProperty("AccessoryDescription");
     removeProperty("HeadsetFormats");
     scheduleHeadset(kHeadsetStop, 0);
 }
@@ -857,6 +855,9 @@ void ScufValorDriver::runHeadsetStep()
 
 bool ScufValorDriver::startAudio()
 {
+    if (audio) {
+        return true;    // the headset can report its volume twice
+    }
     if (audioEndpoint == 0) {
         return false;
     }
