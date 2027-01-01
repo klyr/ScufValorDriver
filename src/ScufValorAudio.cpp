@@ -25,10 +25,10 @@ static const uint32_t kFrameSize = kChannels * sizeof(int16_t);
 static const uint32_t kPacketFrames = kGipSamplesSize / kFrameSize;     // 1 ms
 static const uint32_t kPacketSize = kGipSamplesHeaderSize + kGipSamplesSize;
 
-static const uint32_t kTransferPackets = 4;
+static const uint32_t kTransferPackets = 8;                     // as in xone
 static const uint32_t kTransferFrames = kTransferPackets * kPacketFrames;
-static const uint32_t kTransferCount = 6;                       // 24 ms queued ahead
-static const uint32_t kRingFrames = kTransferFrames * 64;       // a whole number of transfers
+static const uint32_t kTransferCount = 3;                       // 24 ms queued ahead
+static const uint32_t kRingFrames = kTransferFrames * 32;       // a whole number of transfers
 static const uint32_t kSafetyFrames = 2 * kPacketFrames;        // late completions
 static const uint64_t kStartDelay = 10;                         // USB frames, 1 ms each
 static const uint64_t kMinDelay = 2;
@@ -36,11 +36,24 @@ static const uint64_t kMinDelay = 2;
 static const SInt32 kVolumeMax = 80;                            // steps of 0.5 dB
 static const SInt32 kVolumeInitial = 50;                        // -15 dB, to protect ears
 static const IOFixed kVolumeMinDb = -40 * 65536;
-static const float kHalfDecibel = 0.944061f;
+static const uint32_t kUnity = 65536;
+static const uint32_t kHalfDecibel = 61870;                     // 10^(-0.5/20) * kUnity
+
+static constexpr uint32_t gainFor(SInt32 level)
+{
+    uint32_t gain = level > 0 ? kUnity : 0;
+    for (SInt32 step = level; step < kVolumeMax; step++) {
+        gain = static_cast<uint32_t>(static_cast<uint64_t>(gain) * kHalfDecibel / kUnity);
+    }
+    return gain;
+}
+static_assert(gainFor(0) == 0 && gainFor(kVolumeMax) == kUnity, "wrong volume limits");
+static_assert(gainFor(40) > 6520 && gainFor(40) < 6560, "40 steps must be -20 dB");
 
 struct Transfer {
     IOBufferMemoryDescriptor *buffer;
     IOUSBHostIsochronousTransaction packets[kTransferPackets];
+    IOUSBHostIsochronousTransactionCompletion completion;
 };
 
 class ScufValorAudioEngine : public IOAudioEngine {
@@ -75,11 +88,12 @@ private:
     bool playing;
     bool firstLoop;
     UInt32 position;            // next frame to copy from the ring
-    volatile SInt32 volume;
+    volatile uint32_t gain;     // kUnity is full volume
 
     bool addStream();
     bool addVolume();
     void fill(Transfer *transfer, AbsoluteTime time);
+    bool prepare(Transfer *transfer);
     bool submit(Transfer *transfer);
     static void transferDone(void *owner, void *parameter, IOReturn status,
                              IOUSBHostIsochronousTransaction *packets);
@@ -141,7 +155,7 @@ bool ScufValorAudioEngine::addStream()
 
 bool ScufValorAudioEngine::addVolume()
 {
-    volume = kVolumeInitial;
+    gain = gainFor(kVolumeInitial);
     IOAudioLevelControl *control = IOAudioLevelControl::createVolumeControl(
         kVolumeInitial, 0, kVolumeMax, kVolumeMinDb, 0, kIOAudioControlChannelIDAll,
         kIOAudioControlChannelNameAll, 0, kIOAudioControlUsageOutput);
@@ -157,7 +171,7 @@ bool ScufValorAudioEngine::addVolume()
 IOReturn ScufValorAudioEngine::volumeChanged(OSObject *target, IOAudioControl *, SInt32,
                                              SInt32 newValue)
 {
-    static_cast<ScufValorAudioEngine *>(target)->volume = newValue;
+    static_cast<ScufValorAudioEngine *>(target)->gain = gainFor(newValue);
     return kIOReturnSuccess;
 }
 
@@ -214,20 +228,16 @@ IOReturn ScufValorAudioEngine::clipOutputSamples(const void *mixBuffer, void *sa
     const float *in = static_cast<const float *>(mixBuffer) + firstFrame * kChannels;
     int16_t *out = static_cast<int16_t *>(sampleBuffer) + firstFrame * kChannels;
 
-    const SInt32 level = volume;
-    float gain = level > 0 ? 1.0f : 0.0f;
-    for (SInt32 step = level; step < kVolumeMax; step++) {
-        gain *= kHalfDecibel;
-    }
+    const float scale = static_cast<float>(gain) * (32767.0f / kUnity);
 
     for (UInt32 i = 0; i < frameCount * kChannels; i++) {
-        float sample = in[i] * gain;
-        if (sample > 1.0f) {
-            sample = 1.0f;
-        } else if (sample < -1.0f) {
-            sample = -1.0f;
+        float sample = in[i] * scale;
+        if (sample > 32767.0f) {
+            sample = 32767.0f;
+        } else if (sample < -32767.0f) {
+            sample = -32767.0f;
         }
-        out[i] = static_cast<int16_t>(sample * 32767.0f);
+        out[i] = static_cast<int16_t>(sample);
     }
     return kIOReturnSuccess;
 }
@@ -244,8 +254,7 @@ bool ScufValorAudioEngine::startStream(IOUSBHostInterface *usbInterface, IOUSBHo
     receiver = gipReceiver;
 
     for (Transfer &transfer : transfers) {
-        transfer.buffer = interface->createIOBuffer(kIODirectionOut, kTransferPackets * kPacketSize);
-        if (!transfer.buffer) {
+        if (!prepare(&transfer)) {
             stopStream();
             return false;
         }
@@ -260,6 +269,27 @@ bool ScufValorAudioEngine::startStream(IOUSBHostInterface *usbInterface, IOUSBHo
             return false;
         }
     }
+    return true;
+}
+
+// Everything that stays the same from one use of the transfer to the next
+bool ScufValorAudioEngine::prepare(Transfer *transfer)
+{
+    transfer->buffer = interface->createIOBuffer(kIODirectionOut, kTransferPackets * kPacketSize);
+    if (!transfer->buffer) {
+        return false;
+    }
+    uint8_t *bytes = static_cast<uint8_t *>(transfer->buffer->getBytesNoCopy());
+
+    for (uint32_t i = 0; i < kTransferPackets; i++) {
+        gipWriteSamplesHeader(bytes + i * kPacketSize, receiver, 0);
+        transfer->packets[i] = {};
+        transfer->packets[i].requestCount = kPacketSize;
+        transfer->packets[i].offset = i * kPacketSize;
+    }
+    transfer->completion.owner = this;
+    transfer->completion.action = &ScufValorAudioEngine::transferDone;
+    transfer->completion.parameter = transfer;
     return true;
 }
 
@@ -299,7 +329,7 @@ void ScufValorAudioEngine::fill(Transfer *transfer, AbsoluteTime time)
         if (++sequence == 0) {
             sequence = 1;
         }
-        gipWriteSamplesHeader(packet, receiver, sequence);
+        packet[kGipSequenceOffset] = sequence;
 
         if (playing) {
             memcpy(packet + kGipSamplesHeaderSize, samples + position * kFrameSize, kGipSamplesSize);
@@ -316,18 +346,6 @@ void ScufValorAudioEngine::fill(Transfer *transfer, AbsoluteTime time)
 
 bool ScufValorAudioEngine::submit(Transfer *transfer)
 {
-    for (uint32_t i = 0; i < kTransferPackets; i++) {
-        transfer->packets[i] = {};
-        transfer->packets[i].status = kIOReturnInvalid;
-        transfer->packets[i].requestCount = kPacketSize;
-        transfer->packets[i].offset = i * kPacketSize;
-    }
-
-    IOUSBHostIsochronousTransactionCompletion completion = {};
-    completion.owner = this;
-    completion.action = &ScufValorAudioEngine::transferDone;
-    completion.parameter = transfer;
-
     // After a delay, skip the frames that are already gone
     const uint64_t now = interface->getFrameNumber();
     if (nextFrame < now + kMinDelay) {
@@ -335,7 +353,8 @@ bool ScufValorAudioEngine::submit(Transfer *transfer)
     }
 
     const IOReturn result = pipe->io(transfer->buffer, transfer->packets, kTransferPackets,
-                                     nextFrame, kIsochronousTransferOptionsNone, &completion);
+                                     nextFrame, kIsochronousTransferOptionsNone,
+                                     &transfer->completion);
     if (result != kIOReturnSuccess) {
         LOG("could not queue a transfer: 0x%08x", result);
         return false;
