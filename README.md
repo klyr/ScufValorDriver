@@ -3,7 +3,8 @@
 A kernel extension that makes the SCUF Valor wired controller (`1b1c:3a35`)
 appear as an Xbox Wireless Controller (`045e:0b13`), with sticks, triggers,
 rumble and the Share button. A headset plugged into the controller appears as a
-sound output and a microphone. Includes `scuf`, a command-line tool to inspect and test it.
+sound output and a microphone. Includes `scuf`, a command-line tool to inspect
+and test it.
 
 ## Warning
 
@@ -45,7 +46,8 @@ Valor Headset" in System Settings > Sound > Output, and "SCUF Valor Microphone"
 in Input. `scuf details` shows the state of the headset: `ready` means that the
 sound output is available.
 
-The microphone is only read while an app records.
+The microphone is only read while an app records. `Missing packets` in `scuf
+details` counts the milliseconds without sound in the last recording.
 
 ## Xbox button
 

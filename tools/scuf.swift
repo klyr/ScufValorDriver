@@ -128,7 +128,7 @@ func audioFormats(_ data: Data) -> String {
         .joined(separator: ", ")
 }
 
-func showStream(_ title: String, _ className: String) {
+func showStream(_ title: String, _ className: String, _ lossLabel: String) {
     let stream = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(className))
     print(title)
     if stream == 0 {
@@ -137,7 +137,7 @@ func showStream(_ title: String, _ className: String) {
     }
     row("State", property(stream, "IOAudioEngineState") as? Int == 1 ? "in use" : "idle")
     row("Driver delay", (property(stream, "DelayMs") as? Int).map { "\($0) ms" })
-    row("Dropouts, last use", property(stream, "Dropouts"))
+    row(lossLabel, property(stream, "Dropouts"))
     IOObjectRelease(stream)
 }
 
@@ -161,8 +161,8 @@ func showDriver(_ driver: io_service_t) {
     print("Headset")
     row("State", get("HeadsetState"))
     row("Formats", (get("HeadsetFormats") as? Data).map(audioFormats))
-    showStream("Headset sound", "ScufValorSpeakers")
-    showStream("Headset microphone", "ScufValorMicrophone")
+    showStream("Headset sound", "ScufValorSpeakers", "Dropouts")
+    showStream("Headset microphone", "ScufValorMicrophone", "Missing packets")
 }
 
 func details() {
