@@ -83,21 +83,46 @@ static void testSamplesHeader()
     assert(h.length == kGipSamplesSize && h.size == kGipSamplesHeaderSize);
 }
 
-static void testReadSamples()
+// Copies a packet over old sound, and checks that `samples` bytes are followed
+// by silence, with nothing written past the end
+static bool copiesSamples(const uint8_t *packet, uint32_t size, uint32_t samples)
 {
-    uint8_t packet[64] = { 0x60, 0x21, 0x01, 50, 0x30, 0x00, 0xaa };    // 1 ms of 24 kHz mono
-    uint32_t length;
-    assert(gipReadSamples(packet, 54, length) == packet + 6 && length == 48);
+    const uint32_t wanted = 48;     // 1 ms of kGipMono24k
+    uint8_t out[wanted + 1];
+    memset(out, 0xee, sizeof(out));
 
-    assert(!gipReadSamples(packet, 53, length) && length == 0);     // cut short
-    assert(!gipReadSamples(packet, 0, length));                     // nothing received
+    assert(gipCopySamples(packet, size, out, wanted) == (samples == wanted));
+    for (uint32_t i = 0; i < wanted; i++) {
+        if (out[i] != (i < samples ? 0xaa : 0)) {
+            return false;
+        }
+    }
+    return out[wanted] == 0xee;
+}
 
-    packet[3] = 2;                                                  // no samples
-    assert(!gipReadSamples(packet, 54, length));
+static void testCopySamples()
+{
+    uint8_t packet[64];
+    memset(packet, 0xaa, sizeof(packet));
+    packet[0] = kGipSamples;
+    packet[1] = 0x21;
+    packet[2] = 0x01;
+    packet[3] = 50;
+
+    assert(copiesSamples(packet, 54, 48));
+    assert(copiesSamples(packet, 53, 0));   // cut short
+    assert(copiesSamples(packet, 0, 0));    // nothing received
+
+    packet[3] = 60;                         // more than 1 ms
+    assert(copiesSamples(packet, 64, 48));
+    packet[3] = 22;                         // less than 1 ms
+    assert(copiesSamples(packet, 26, 20));
+    packet[3] = 2;                          // no samples
+    assert(copiesSamples(packet, 6, 0));
 
     packet[0] = kGipStatus;
     packet[3] = 50;
-    assert(!gipReadSamples(packet, 54, length));
+    assert(copiesSamples(packet, 54, 0));
 }
 
 int main()
@@ -106,6 +131,6 @@ int main()
     testAudioFormats();
     testRealHeadset();
     testSamplesHeader();
-    testReadSamples();
+    testCopySamples();
     puts("ok");
 }

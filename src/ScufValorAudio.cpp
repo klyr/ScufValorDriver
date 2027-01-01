@@ -506,6 +506,8 @@ bool ScufValorMicrophone::open(IOUSBHostInterface *usbInterface, uint8_t endpoin
 
 bool ScufValorMicrophone::initHardware(IOService *provider)
 {
+    // macOS must stay behind the transfer that is being received
+    setInputSampleOffset((kTransferPackets + kSafetyMs) * kMicrophone.packetFrames);
     setProperty("DelayMs", kTransferPackets + kSafetyMs, 32);
     return ScufValorStream::initHardware(provider);
 }
@@ -548,18 +550,9 @@ void ScufValorMicrophone::process(Transfer *transfer, AbsoluteTime time)
 
     IOLockLock(lock);
     for (uint32_t i = 0; i < kTransferPackets; i++, packet += kMicrophone.packetSize) {
-        uint8_t *out = reinterpret_cast<uint8_t *>(samples + position);
-        uint32_t length;
-        const uint8_t *in = gipReadSamples(packet, transfer->packets[i].completeCount, length);
-
-        if (length < wanted) {
-            bzero(out + length, wanted - length);
+        if (!gipCopySamples(packet, transfer->packets[i].completeCount,
+                            reinterpret_cast<uint8_t *>(samples + position), wanted)) {
             dropouts++;
-        } else {
-            length = wanted;
-        }
-        if (in) {
-            memcpy(out, in, length);
         }
         position += kMicrophone.packetFrames;
     }

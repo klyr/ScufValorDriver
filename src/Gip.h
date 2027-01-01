@@ -9,6 +9,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <string.h>
 
 enum GipCommand : uint8_t {
     kGipAcknowledge = 0x01,
@@ -119,18 +120,22 @@ static inline const uint8_t *gipAudioFormats(const uint8_t *data, uint32_t size,
     return data + start + 1;
 }
 
-// The samples of a packet from the microphone, after a 2-byte field that is not
-// used here. Null if the packet holds none.
-static inline const uint8_t *gipReadSamples(const uint8_t *data, uint32_t size, uint32_t &length)
+// Copies the samples of a microphone packet, which follow a 2-byte flow rate.
+// Always fills `out`, with silence if need be. False if samples were missing.
+static inline bool gipCopySamples(const uint8_t *data, uint32_t size, uint8_t *out, uint32_t wanted)
 {
+    const uint32_t flowRateSize = 2;
     GipHeader header;
-    length = 0;
+    uint32_t length = 0;
 
-    if (!gipReadHeader(data, size, header) || header.command != kGipSamples || header.length <= 2) {
-        return nullptr;
+    if (gipReadHeader(data, size, header) && header.command == kGipSamples &&
+        header.length > flowRateSize) {
+        length = header.length - flowRateSize;
+        length = length < wanted ? length : wanted;
+        memcpy(out, data + header.size + flowRateSize, length);
     }
-    length = header.length - 2;
-    return data + header.size + 2;
+    memset(out + length, 0, wanted - length);
+    return length == wanted;
 }
 
 // The length takes 2 bytes, padded to 3 because headers have an even size
