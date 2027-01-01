@@ -36,7 +36,10 @@ enum GipOption : uint8_t {
 };
 
 static const uint8_t kGipConnected = 0x80;  // in the first status byte
-static const uint8_t kGipStereo48k = 0x10;  // audio format: 48 kHz, 16-bit stereo
+
+// Audio formats, 16-bit
+static const uint8_t kGipMono24k = 0x09;
+static const uint8_t kGipStereo48k = 0x10;
 
 // One millisecond of kGipStereo48k
 static const uint32_t kGipSamplesSize = 192;
@@ -114,6 +117,20 @@ static inline const uint8_t *gipAudioFormats(const uint8_t *data, uint32_t size,
     }
     count = pairs;
     return data + start + 1;
+}
+
+// The samples of a packet from the microphone, after a 2-byte field that is not
+// used here. Null if the packet holds none.
+static inline const uint8_t *gipReadSamples(const uint8_t *data, uint32_t size, uint32_t &length)
+{
+    GipHeader header;
+    length = 0;
+
+    if (!gipReadHeader(data, size, header) || header.command != kGipSamples || header.length <= 2) {
+        return nullptr;
+    }
+    length = header.length - 2;
+    return data + header.size + 2;
 }
 
 // The length takes 2 bytes, padded to 3 because headers have an even size

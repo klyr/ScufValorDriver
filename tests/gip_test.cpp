@@ -83,11 +83,29 @@ static void testSamplesHeader()
     assert(h.length == kGipSamplesSize && h.size == kGipSamplesHeaderSize);
 }
 
+static void testReadSamples()
+{
+    uint8_t packet[64] = { 0x60, 0x21, 0x01, 50, 0x30, 0x00, 0xaa };    // 1 ms of 24 kHz mono
+    uint32_t length;
+    assert(gipReadSamples(packet, 54, length) == packet + 6 && length == 48);
+
+    assert(!gipReadSamples(packet, 53, length) && length == 0);     // cut short
+    assert(!gipReadSamples(packet, 0, length));                     // nothing received
+
+    packet[3] = 2;                                                  // no samples
+    assert(!gipReadSamples(packet, 54, length));
+
+    packet[0] = kGipStatus;
+    packet[3] = 50;
+    assert(!gipReadSamples(packet, 54, length));
+}
+
 int main()
 {
     testHeader();
     testAudioFormats();
     testRealHeadset();
     testSamplesHeader();
+    testReadSamples();
     puts("ok");
 }
